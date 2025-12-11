@@ -1,6 +1,7 @@
 from pydantic_settings import BaseSettings
 from pathlib import Path
 from typing import Optional
+import os
 
 BASE_DIR = Path(__file__).parent.parent.parent
 
@@ -12,7 +13,7 @@ class Settings(BaseSettings):
     AUTO_COMMIT_INTERVAL_MINUTES: int = 10
 
     # Gemini API
-    GEMINI_API_KEY: str
+    GEMINI_API_KEY: Optional[str] = None # Optional so it doesn't crash on import if missing
     GEMINI_MODEL: str = "gemini-2.5-flash"
     GEMINI_COST_LIMIT_USD: float = 100.0
     GEMINI_MAX_TOKENS_PER_REQUEST: int = 100000
@@ -39,14 +40,7 @@ class Settings(BaseSettings):
         env_file_encoding = "utf-8"
         extra = "ignore"
 
-try:
-    settings = Settings()
-except Exception:
-    # Fallback or allow validation error to propagate when actually used
-    # For now, creating a dummy if needed, but better to let it fail if key missing
-    # However, in some environments (like CI/Build), we might want to be lenient
-    import os
-    if not os.getenv("GEMINI_API_KEY"):
-         # This allows import without error, but will fail at runtime if key is needed
-         os.environ["GEMINI_API_KEY"] = "dummy"
-    settings = Settings()
+def load_config() -> Settings:
+    return Settings()
+
+settings = load_config()

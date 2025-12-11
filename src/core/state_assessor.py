@@ -1,47 +1,81 @@
+"""
+State Assessor Module.
+Collects system metrics and state information.
+"""
+
 import asyncio
+import psutil
+import platform
+import socket
 from datetime import datetime
-from typing import Dict, Any
-from src.execution.action_executor import ActionExecutor
 from src.shared.models import SystemState
-from src.shared.logger import logger
 
 class StateAssessor:
-    """Captures system state snapshots."""
+    """Collects current system state metrics."""
 
-    @staticmethod
-    async def get_system_snapshot() -> SystemState:
-        logger.debug("Capturing system snapshot...")
+    async def assess(self) -> SystemState:
+        """
+        Collects comprehensive system state.
 
-        tasks = {
-            "uptime": ActionExecutor.execute("uptime"),
-            "memory": ActionExecutor.execute("free -m"),
-            "disk": ActionExecutor.execute("df -h /"),
-            "load": ActionExecutor.execute("cat /proc/loadavg"),
-            "processes": ActionExecutor.execute("ps aux --sort=-%cpu | head -n 10")
+        Returns:
+            SystemState object containing metrics.
+        """
+        # Run potentially blocking I/O in thread pool if needed,
+        # but psutil is generally fast enough.
+        # For disk I/O or network scans, async wrapping is good.
+
+        loop = asyncio.get_event_loop()
+
+        # Use psutil for metrics
+        cpu_usage = psutil.cpu_percent(interval=0.1)
+        memory = psutil.virtual_memory()
+        disk = psutil.disk_usage('/')
+
+        # Get uptime
+        boot_time = datetime.fromtimestamp(psutil.boot_time())
+        uptime_delta = datetime.now() - boot_time
+        uptime_str = str(uptime_delta)
+
+        # Process summary (top 5 by CPU)
+        processes = []
+        for proc in psutil.process_iter(['pid', 'name', 'cpu_percent']):
+            try:
+                processes.append(proc.info)
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                pass
+
+        processes.sort(key=lambda p: p['cpu_percent'], reverse=True)
+        top_processes = processes[:5]
+        process_summary = ", ".join([f"{p['name']} ({p['cpu_percent']}%)" for p in top_processes])
+
+        # Network info
+        net_io = psutil.net_io_counters()
+        network_stats = {
+            "bytes_sent": net_io.bytes_sent,
+            "bytes_recv": net_io.bytes_recv
         }
 
-        results = await asyncio.gather(*tasks.values())
-        data = {}
-
-        for key, result in zip(tasks.keys(), results):
-            if result.exit_code == 0:
-                data[key] = result.stdout.strip()
-            else:
-                data[key] = f"Error: {result.stderr}"
-
-        # Simple parsing could be added here, but raw output is often fine for LLM context
-        # The LLM can parse "free -m" output itself.
-
-        # Mapping to SystemState fields roughly, putting everything else in process_list_summary or parsing
-        # For now, we fit into SystemState structure.
-        # Since SystemState expects specific fields, we might need to parse or just store in a flexible way if we change the model.
-        # But let's try to map what we can.
+        # Services (mock for now or basic check)
+        # Real service check requires systemctl which we can run via subprocess
+        # For basic state, we skip heavy shell calls here to keep it fast,
+        # unless requested.
+        services = {}
 
         return SystemState(
-            timestamp=datetime.utcnow(),
-            cpu_usage=0.0, # Placeholder, would need parsing
-            memory_usage={"raw": data.get("memory")},
-            disk_usage={"raw": data.get("disk")},
-            uptime=data.get("uptime", ""),
-            process_list_summary=data.get("processes", "")
+            cpu_usage=cpu_usage,
+            memory_usage={
+                "total": memory.total,
+                "available": memory.available,
+                "percent": memory.percent
+            },
+            disk_usage={
+                "total": disk.total,
+                "used": disk.used,
+                "free": disk.free,
+                "percent": disk.percent
+            },
+            process_list_summary=process_summary,
+            uptime=uptime_str,
+            network=network_stats,
+            services=services
         )

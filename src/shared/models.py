@@ -33,7 +33,7 @@ class ExecutionStateEnum(str, Enum):
 
 class SuccessCriterion(BaseModel):
     description: str
-    verification_method: str  # e.g., "grep_file", "check_process"
+    verification_method: str = "gemini_eval"  # e.g., "grep_file", "check_process", "gemini_eval"
     verification_args: Dict[str, Any] = Field(default_factory=dict)
 
 class Constraint(BaseModel):
@@ -105,6 +105,8 @@ class SystemState(BaseModel):
     disk_usage: Dict[str, Any] = Field(default_factory=dict)
     process_list_summary: str = ""
     uptime: str = ""
+    services: Dict[str, str] = Field(default_factory=dict)
+    network: Dict[str, Any] = Field(default_factory=dict)
 
 class ExecutionContext(BaseModel):
     """Context for Gemini prompt"""

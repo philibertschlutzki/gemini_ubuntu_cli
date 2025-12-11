@@ -1,65 +1,119 @@
+"""
+Action Executor Module.
+Executes shell commands with optional sudo access and retry logic.
+"""
+
 import asyncio
+import logging
 import time
-import shlex
-from typing import Optional
+from datetime import datetime
 from src.shared.models import ExecutionResult
-from src.shared.config import settings
-from src.shared.logger import logger
+
+logger = logging.getLogger(__name__)
 
 class ActionExecutor:
-    """Executes shell commands with timeout and capture."""
+    """Executes shell commands."""
 
-    @staticmethod
-    async def execute(command: str, timeout: Optional[int] = None, retry_attempt: int = 0) -> ExecutionResult:
-        if timeout is None:
-            timeout = settings.COMMAND_TIMEOUT if hasattr(settings, 'COMMAND_TIMEOUT') else 300
+    def __init__(self, timeout_seconds: int = 300, max_retries: int = 3):
+        self.timeout_seconds = timeout_seconds
+        self.max_retries = max_retries
+
+    async def execute(self, command: str, with_sudo: bool = False) -> ExecutionResult:
+        """
+        Execute a command in the shell with retry logic.
+
+        Args:
+            command: The command string to execute.
+            with_sudo: Whether to prepend 'sudo'.
+
+        Returns:
+            ExecutionResult object.
+        """
+        last_result = None
+
+        for attempt in range(1, self.max_retries + 1):
+            last_result = await self._execute_single(command, with_sudo, attempt)
+
+            if last_result.exit_code == 0:
+                return last_result
+
+            # If failed, log and wait before retry (exponential backoff)
+            if attempt < self.max_retries:
+                wait_time = 2 ** (attempt - 1)
+                logger.warning(f"Command failed (Exit {last_result.exit_code}). Retrying in {wait_time}s...")
+                await asyncio.sleep(wait_time)
+
+        return last_result
+
+    async def _execute_single(self, command: str, with_sudo: bool, attempt: int) -> ExecutionResult:
+        final_cmd = command
+        if with_sudo and not command.strip().startswith("sudo"):
+            final_cmd = f"sudo {command}"
 
         start_time = time.time()
-        logger.debug(f"Executing command: {command} (Attempt: {retry_attempt})")
 
         try:
+            logger.debug(f"Executing (Attempt {attempt}): {final_cmd}")
             process = await asyncio.create_subprocess_shell(
-                command,
+                final_cmd,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
+                stderr=asyncio.subprocess.PIPE,
+                limit=1024*1024
             )
 
             try:
-                stdout_bytes, stderr_bytes = await asyncio.wait_for(process.communicate(), timeout=timeout)
-                stdout = stdout_bytes.decode('utf-8', errors='replace')
-                stderr = stderr_bytes.decode('utf-8', errors='replace')
-                exit_code = process.returncode
+                stdout_data, stderr_data = await asyncio.wait_for(
+                    process.communicate(),
+                    timeout=self.timeout_seconds
+                )
             except asyncio.TimeoutError:
-                # Kill the process if it times out
                 try:
                     process.kill()
-                    await process.wait()
                 except ProcessLookupError:
                     pass
+                duration = (time.time() - start_time) * 1000
+                return ExecutionResult(
+                    command=final_cmd,
+                    exit_code=-1,
+                    stdout="",
+                    stderr=f"Command timed out after {self.timeout_seconds}s",
+                    duration_ms=duration,
+                    retry_attempt=attempt
+                )
 
-                stdout = ""
-                stderr = f"Command timed out after {timeout} seconds"
-                exit_code = 124 # Standard timeout exit code
+            duration = (time.time() - start_time) * 1000
+
+            stdout_str = stdout_data.decode(errors='replace')
+            stderr_str = stderr_data.decode(errors='replace')
+
+            return ExecutionResult(
+                command=final_cmd,
+                exit_code=process.returncode,
+                stdout=stdout_str,
+                stderr=stderr_str,
+                duration_ms=duration,
+                retry_attempt=attempt
+            )
 
         except Exception as e:
-            stdout = ""
-            stderr = f"Execution failed: {str(e)}"
-            exit_code = -1
+            duration = (time.time() - start_time) * 1000
+            logger.error(f"Execution failed: {e}")
+            return ExecutionResult(
+                command=final_cmd,
+                exit_code=-1,
+                stdout="",
+                stderr=str(e),
+                duration_ms=duration,
+                retry_attempt=attempt
+            )
 
-        duration = (time.time() - start_time) * 1000 # ms
-
-        result = ExecutionResult(
-            command=command,
-            exit_code=exit_code,
-            stdout=stdout,
-            stderr=stderr,
-            duration_ms=duration,
-            retry_attempt=retry_attempt
-        )
-
-        if exit_code != 0:
-            logger.warning(f"Command failed: {command} (Exit: {exit_code})")
-        else:
-            logger.debug(f"Command success: {command}")
-
-        return result
+    async def execute_all(self, commands: list[str]) -> list[ExecutionResult]:
+        """Execute a list of commands sequentially."""
+        results = []
+        for cmd in commands:
+            result = await self.execute(cmd)
+            results.append(result)
+            if result.exit_code != 0:
+                # Stop on failure for safety in this basic runner
+                break
+        return results

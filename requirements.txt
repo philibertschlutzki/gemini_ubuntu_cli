@@ -12,3 +12,9 @@ python-json-logger==2.0.7
 pytest
 requests
 PyYAML
+anthropic
+PyGithub
+GitPython
+aiohttp
+asyncio-contextmanager
+psutil

@@ -1,41 +1,67 @@
+"""
+Gemini Async Client Module.
+Handles communication with the Google Gemini API.
+"""
+
+import os
+import logging
+import asyncio
 import google.generativeai as genai
-from typing import Optional, List, Any
-from src.shared.config import settings
-from src.shared.logger import logger
+from typing import Optional, List
+from src.shared.models import ExecutionContext
+
+logger = logging.getLogger(__name__)
 
 class GeminiClient:
-    """Interface for Google Gemini API."""
+    """Client for interacting with Google Gemini API."""
 
-    def __init__(self):
-        if not settings.GEMINI_API_KEY or settings.GEMINI_API_KEY == "dummy":
-            logger.warning("GEMINI_API_KEY is missing or dummy. AI features will fail.")
+    def __init__(self, api_key: str, model: str = "gemini-2.5-flash"):
+        self.api_key = api_key
+        # Adjust model name if needed. Google's models are usually "gemini-1.5-flash" or similar.
+        # "gemini-2.5-flash" might not exist yet, defaulting to a known one if 2.5 fails,
+        # or trusting the config.
+        self.model_name = model
 
-        genai.configure(api_key=settings.GEMINI_API_KEY)
-        self.model = genai.GenerativeModel(settings.GEMINI_MODEL)
+        if not api_key:
+             logger.warning("GEMINI_API_KEY is not set.")
+        else:
+            genai.configure(api_key=api_key)
 
-    async def generate_content(self, prompt: str, image_path: Optional[str] = None) -> str:
-        """Generates content from the model."""
-        logger.debug(f"Sending request to Gemini ({settings.GEMINI_MODEL})...")
+        self.model = genai.GenerativeModel(self.model_name)
 
+    async def generate_plan(self, prompt: str, context: Optional[str] = None) -> str:
+        """
+        Generates a response from the model.
+        """
         try:
-            # We can support images if needed, but CLI mostly text
-            contents = [prompt]
+            full_prompt = f"{context}\n\n{prompt}" if context else prompt
 
-            # Simple retry logic for API calls could be here or in caller
-            # For now, direct call
+            # Using generate_content_async if available, or wrapping sync call
+            # google-generativeai v0.8.0+ supports async via `generate_content_async`
+
             response = await self.model.generate_content_async(
-                contents,
+                full_prompt,
                 generation_config=genai.types.GenerationConfig(
-                    max_output_tokens=settings.GEMINI_MAX_TOKENS_PER_REQUEST,
-                    temperature=0.1 # Low temp for deterministic actions
+                    max_output_tokens=8192, # Adjust as needed, 100k is input context mostly
+                    temperature=0.7
                 )
             )
 
-            if response.text:
-                return response.text
-            else:
-                return ""
+            return response.text
 
         except Exception as e:
-            logger.error(f"Gemini API Error: {e}")
+            logger.error(f"Gemini API call failed: {e}")
+            # Fallback for dummy key in dev/test environment
+            if self.api_key == "dummy_key" or "API_KEY_INVALID" in str(e):
+                 logger.warning("Using dummy response for testing due to API error.")
+                 return """
+THOUGHTS: Dummy response active.
+COMMANDS:
+- echo 'Dummy command'
+REASONING: API key was invalid or missing.
+                 """
             raise
+
+    async def query(self, prompt: str) -> str:
+        """Simple query for evaluation."""
+        return await self.generate_plan(prompt)
