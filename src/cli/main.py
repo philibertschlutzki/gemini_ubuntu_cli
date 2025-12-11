@@ -1,76 +1,61 @@
-import argparse
-import asyncio
+"""
+Main CLI Entry Point.
+"""
+
 import sys
-from pathlib import Path
+import os
+import asyncio
+import logging
+import argparse
+from dotenv import load_dotenv
+
+# Ensure src is in python path
+sys.path.append(os.path.join(os.path.dirname(__file__), '../..'))
+
 from src.core.objective_parser import ObjectiveParser
 from src.core.objective_runner import ObjectiveRunner
-from src.core.objective_scheduler import ObjectiveScheduler
-from src.shared.logger import logger
+from src.ai.gemini_async import GeminiClient
+from src.shared.config import load_config # Stub needed
 
-async def run_single(file_path: Path):
-    try:
-        logger.info(f"Loading objective from {file_path}")
-        spec = ObjectiveParser.parse(file_path)
+# Basic logging setup
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.StreamHandler(sys.stdout),
+        logging.FileHandler('execution.log')
+    ]
+)
+logger = logging.getLogger("main")
 
-        runner = ObjectiveRunner(spec)
-        status = await runner.run()
-
-        logger.info(f"Objective finished with status: {status.status.value}")
-
-    except Exception as e:
-        logger.exception(f"Fatal error running objective: {e}")
-        sys.exit(1)
-
-async def run_all(objectives_dir: Path):
-    try:
-        logger.info(f"Scanning objectives in {objectives_dir}...")
-        scheduler = ObjectiveScheduler()
-
-        if not objectives_dir.exists():
-            logger.error(f"Directory not found: {objectives_dir}")
-            return
-
-        count = 0
-        for f in objectives_dir.glob("*.md"):
-            if f.name.lower() in ["readme.md", "template.md"]:
-                continue
-
-            try:
-                spec = ObjectiveParser.parse(f)
-                scheduler.add_objective(spec)
-                count += 1
-            except Exception as e:
-                logger.error(f"Failed to parse {f}: {e}")
-
-        logger.info(f"Found {count} objectives. Starting scheduler...")
-        await scheduler.run_all()
-
-    except Exception as e:
-        logger.exception(f"Fatal error in scheduler: {e}")
-        sys.exit(1)
-
-def main():
-    if len(sys.argv) > 1 and sys.argv[1] == "run-all":
-        # Run all objectives in 'objectives' folder by default
-        # Or parse a second arg if provided
-        obj_dir = Path("objectives")
-        asyncio.run(run_all(obj_dir))
-        return
-
-    parser = argparse.ArgumentParser(description="Gemini Ubuntu CLI")
-    parser.add_argument("objective_file", type=str, help="Path to the markdown objective file or 'run-all'")
-
+async def main():
+    parser = argparse.ArgumentParser(description="Gemini Ubuntu CLI v2.0")
+    parser.add_argument("objective_file", help="Path to the Markdown objective file")
     args = parser.parse_args()
 
-    if args.objective_file == "run-all":
-        # Should have been caught above, but just in case
-        asyncio.run(run_all(Path("objectives")))
-    else:
-        file_path = Path(args.objective_file)
-        if not file_path.exists():
-            print(f"Error: File not found: {file_path}")
-            sys.exit(1)
-        asyncio.run(run_single(file_path))
+    # Load env
+    load_dotenv()
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        logger.error("GEMINI_API_KEY not found in .env")
+        # For testing purposes, we might want to allow running without API key if we mock it,
+        # but strictly speaking it's required.
+        # return
+
+    # Parse Objective
+    try:
+        objective = ObjectiveParser.parse(args.objective_file)
+        logger.info(f"Loaded objective: {objective.title}")
+    except Exception as e:
+        logger.error(f"Failed to parse objective: {e}")
+        return
+
+    # Initialize Components
+    gemini_client = GeminiClient(api_key=api_key)
+
+    # Run
+    runner = ObjectiveRunner(objective, gemini_client)
+    await runner.run()
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())

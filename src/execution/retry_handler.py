@@ -1,41 +1,31 @@
+"""
+Retry Handler Module.
+Basic retry logic helper.
+"""
+
 import asyncio
-from typing import Callable, Awaitable
-from src.shared.models import ExecutionResult
-from src.shared.logger import logger
+import logging
+from typing import Callable, Any
+
+logger = logging.getLogger(__name__)
 
 class RetryHandler:
-    """Handles retry logic for command execution."""
+    """Handles retries for operations."""
 
-    def __init__(self, max_retries: int = 3):
-        self.max_retries = max_retries
-
-    async def execute_with_retry(
-        self,
-        execute_func: Callable[..., Awaitable[ExecutionResult]],
-        command: str,
-        **kwargs
-    ) -> ExecutionResult:
+    @staticmethod
+    async def run_with_retry(func: Callable, max_retries: int = 3, *args, **kwargs) -> Any:
         """
-        Executes a command with retries.
+        Run a function with retries.
         """
-        last_result = None
+        last_exception = None
+        for attempt in range(1, max_retries + 1):
+            try:
+                return await func(*args, **kwargs)
+            except Exception as e:
+                last_exception = e
+                if attempt < max_retries:
+                     wait = 2 ** (attempt - 1)
+                     logger.warning(f"Operation failed: {e}. Retrying in {wait}s...")
+                     await asyncio.sleep(wait)
 
-        for attempt in range(self.max_retries + 1):
-            # Update kwargs with current retry attempt
-            kwargs['retry_attempt'] = attempt
-
-            result = await execute_func(command, **kwargs)
-            last_result = result
-
-            if result.exit_code == 0:
-                return result
-
-            if attempt < self.max_retries:
-                logger.warning(
-                    f"Command failed (Exit {result.exit_code}). Retrying {attempt + 1}/{self.max_retries}..."
-                )
-                await asyncio.sleep(1) # Simple backoff
-            else:
-                logger.error(f"Command failed after {self.max_retries} retries: {command}")
-
-        return last_result # Return the last failure result
+        raise last_exception
