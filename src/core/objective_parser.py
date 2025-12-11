@@ -2,7 +2,7 @@ import re
 import yaml
 from pathlib import Path
 from typing import Dict, Any, List, Optional
-from src.shared.models import ObjectiveSpec, ObjectiveConfig
+from src.shared.models import ObjectiveSpec, ObjectiveConfig, SuccessCriterion
 
 class ObjectiveParser:
     """Parses Markdown objective files into ObjectiveSpec objects."""
@@ -50,7 +50,14 @@ class ObjectiveParser:
             for line in raw_criteria.splitlines():
                 stripped = line.strip()
                 if stripped.startswith("- ") or stripped.startswith("* "):
-                    success_criteria.append(stripped[2:].strip())
+                    # Simple string to SuccessCriterion conversion
+                    # In a real implementation, we might parse verification methods more intelligently
+                    # For now, we'll map the string to description and use a default verification method
+                    desc = stripped[2:].strip()
+                    success_criteria.append(SuccessCriterion(
+                        description=desc,
+                        verification_method="manual_verification" # Default
+                    ))
 
         # 4. Configuration & Metadata (YAML parsing)
         # We merge multiple sections that contain configuration
