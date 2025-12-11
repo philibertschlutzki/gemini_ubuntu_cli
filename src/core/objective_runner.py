@@ -4,14 +4,14 @@ from datetime import datetime
 from typing import Optional
 from src.shared.models import (
     ObjectiveSpec,
-    ObjectiveStatus,
+    ExecutionStateEnum,
     ActionPlan,
     ExecutionStatus,
     ExecutionResult
 )
 from src.shared.config import settings
 from src.shared.logger import logger
-from src.ai.gemini_client import GeminiClient
+from src.ai.gemini_async import GeminiClient
 from src.ai.prompt_builder import PromptBuilder
 from src.core.state_assessor import StateAssessor
 from src.core.context_manager import ContextManager
@@ -31,7 +31,7 @@ class ObjectiveRunner:
         self.gemini = GeminiClient()
         self.assessor = StateAssessor()
         self.evaluator = CriteriaEvaluator(self.gemini)
-        self.context = ContextManager()
+        self.context = ContextManager(self.objective)
         self.learnings_store = LearningsStore()
 
         # Load learnings
@@ -46,8 +46,8 @@ class ObjectiveRunner:
 
         self.status = ExecutionStatus(
             objective_id=self.run_id,
-            status=ObjectiveStatus.RUNNING,
-            active_objective_title=objective.title
+            status=ExecutionStateEnum.RUNNING,
+            # active_objective_title=objective.title # Removed as it's not in ExecutionStatus model
         )
 
         # Reporting
@@ -124,7 +124,7 @@ class ObjectiveRunner:
                 # 4. Execute Commands
                 for cmd in commands:
                     result = await ActionExecutor.execute(cmd)
-                    self.context.add_entry(f"Command: {cmd}\nOutput: {result.stdout}\nError: {result.stderr}\nExit: {result.exit_code}")
+                    self.context.add_result(result)
 
                     if result.exit_code != 0:
                         logger.warning(f"Command failed: {cmd}")
@@ -136,7 +136,7 @@ class ObjectiveRunner:
 
                 if success:
                     logger.info("Success criteria met!")
-                    self.status.status = ObjectiveStatus.COMPLETED
+                    self.status.status = ExecutionStateEnum.COMPLETED
                     self.status.progress = 100.0
 
                     # Record Success
@@ -152,7 +152,7 @@ class ObjectiveRunner:
                 await self._update_reporting()
 
             logger.warning("Max iterations reached without success.")
-            self.status.status = ObjectiveStatus.FAILED
+            self.status.status = ExecutionStateEnum.FAILED
 
             # Record Failure
             self.learnings_store.record_failure({
@@ -166,7 +166,7 @@ class ObjectiveRunner:
 
         except Exception as e:
             logger.exception(f"Unhandled exception in runner: {e}")
-            self.status.status = ObjectiveStatus.FAILED
+            self.status.status = ExecutionStateEnum.FAILED
             self.error_logger.log_error("Critical Runner Exception", detail=str(e))
             await self._update_reporting()
             raise e

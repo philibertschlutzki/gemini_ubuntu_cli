@@ -1,6 +1,6 @@
 import asyncio
 from typing import List, Dict, Set
-from src.shared.models import ObjectiveSpec, ObjectiveStatus
+from src.shared.models import ObjectiveSpec, ExecutionStateEnum
 from src.core.objective_runner import ObjectiveRunner
 from src.shared.logger import logger
 
@@ -53,7 +53,7 @@ class ObjectiveScheduler:
                 runner = ObjectiveRunner(spec)
                 result = await runner.run()
 
-                if result.status == ObjectiveStatus.COMPLETED:
+                if result.status == ExecutionStateEnum.COMPLETED:
                     self.completed_ids.add(obj_id)
                     progress_made = True
                 else:

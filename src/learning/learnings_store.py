@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 from typing import Dict, Any, List
 from src.shared.logger import logger
-from src.shared.models import Learnings
+# from src.shared.models import Learnings # Removed as Learnings model is missing
 
 class LearningsStore:
     """Manages persistent learnings."""
@@ -16,13 +16,14 @@ class LearningsStore:
         self.failures_file = self.base_dir / "failed_approaches.json"
         self.history_file = self.base_dir / "objective_history.json"
 
-    def load_learnings(self) -> Learnings:
+    def load_learnings(self) -> Dict[str, List[Dict[str, Any]]]:
         """Loads all learnings into memory."""
-        return Learnings(
-            successful_patterns=self._load_file(self.patterns_file),
-            failed_approaches=self._load_file(self.failures_file),
-            objective_history=self._load_file(self.history_file)
-        )
+        # Returning a simple dict instead of typed Learnings model for now
+        return {
+            "successful_patterns": self._load_file(self.patterns_file),
+            "failed_approaches": self._load_file(self.failures_file),
+            "objective_history": self._load_file(self.history_file)
+        }
 
     def _load_file(self, path: Path) -> List[Dict[str, Any]]:
         if not path.exists():
@@ -44,6 +45,20 @@ class LearningsStore:
         current = self._load_file(self.failures_file)
         current.append(failure)
         self._write_file(self.failures_file, current)
+
+    def get_relevant_learnings(self, objective: Any) -> List[Any]:
+        """
+        Returns relevant learnings for a given objective.
+        This is a simplified version that just returns all successful patterns.
+        In the future, this should use vector similarity or tagging.
+        """
+        # Load from patterns file which contains objects with 'context', 'successful_action', etc.
+        # We need to return objects compatible with LearningEntry if we want to be strict,
+        # or just dictionaries. The PromptOptimizer expects list of LearningEntry or similar structure
+        # if using the typed version, but here we are using dictionaries.
+
+        # Let's return raw list of dicts for now.
+        return self._load_file(self.patterns_file)
 
     def _write_file(self, path: Path, data: Any):
         path.write_text(json.dumps(data, indent=2), encoding="utf-8")

@@ -1,7 +1,7 @@
 import json
-from src.ai.gemini_client import GeminiClient
+from src.ai.gemini_async import GeminiClient
 from src.ai.prompt_builder import PromptBuilder
-from src.shared.models import ObjectiveSpec, SystemSnapshot
+from src.shared.models import ObjectiveSpec, SystemState
 from src.shared.logger import logger
 
 class CriteriaEvaluator:
@@ -10,7 +10,7 @@ class CriteriaEvaluator:
     def __init__(self, gemini_client: GeminiClient):
         self.gemini = gemini_client
 
-    async def evaluate(self, objective: ObjectiveSpec, snapshot: SystemSnapshot) -> bool:
+    async def evaluate(self, objective: ObjectiveSpec, snapshot: SystemState) -> bool:
         logger.debug("Evaluating success criteria...")
         prompt = PromptBuilder.build_evaluation_prompt(objective, snapshot)
 
