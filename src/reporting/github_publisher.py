@@ -9,20 +9,16 @@ import os
 import time
 from datetime import datetime
 import logging
-from typing import List
+from typing import List, Dict
 
 logger = logging.getLogger(__name__)
 
+class GitError(Exception):
+    pass
 
 class GitHubPublisher:
     """
     Manages automatic pushing to GitHub repository.
-
-    Features:
-    - Async loop pushing every 10 minutes
-    - Detects changed files
-    - Creates meaningful commit messages
-    - Handles git operations asynchronously
     """
 
     def __init__(
@@ -34,185 +30,139 @@ class GitHubPublisher:
         self.repo_path = repo_path
         self.github_token = github_token
         self.branch = branch
-        self.last_push_time = 0
-        self.push_interval = 600  # 10 minutes in seconds
-        self.is_running = False
+        self.running_objectives: Dict[str, bool] = {}
 
-    async def start_auto_push(self) -> None:
-        """
-        Start the auto-push loop.
+    async def start_auto_push_loop(self, objective_id: str):
+        """Start 10-minute auto-push loop for objective"""
 
-        Runs continuously, pushing changes every 10 minutes.
-        """
-        self.is_running = True
-        logger.info("Starting auto-push loop (10 min interval)")
+        self.running_objectives[objective_id] = True
+        interval = 600  # 10 minutes
 
-        while self.is_running:
+        logger.info(f"Started auto-push loop for {objective_id}")
+
+        while self.running_objectives.get(objective_id):
             try:
-                # Sleep first to allow some work to happen
-                await asyncio.sleep(self.push_interval)
+                # Wait first? Or push immediately? Loop implies interval.
+                # Assuming wait first.
+                await asyncio.sleep(interval)
 
-                if not self.is_running:
+                if not self.running_objectives.get(objective_id):
                     break
 
-                # Check for changes
-                changes = await self._get_changed_files()
-
-                if changes:
-                    logger.info(f"Found {len(changes)} changed files")
-
-                    # Stage files
-                    await self._git_add(changes)
-
-                    # Create commit message
-                    commit_msg = self._create_commit_message()
-
-                    # Commit
-                    await self._git_commit(commit_msg)
-
-                    # Push
-                    await self._git_push()
-
-                    self.last_push_time = time.time()
-                    logger.info(f"✅ Pushed to GitHub at {datetime.now()}")
-                else:
-                    logger.debug("No changes to push")
+                await self.push_updates(objective_id)
 
             except Exception as e:
-                logger.error(f"Auto-push cycle failed: {str(e)}")
-                # Continue anyway - don't break the loop
+                logger.error(f"Push failed: {e}")
+                # Don't stop loop, retry in 10 min
 
-    async def force_push(self) -> None:
-        """
-        Force an immediate push regardless of changes.
+        logger.info(f"Stopped auto-push loop for {objective_id}")
 
-        Used at the end of execution to ensure final results are saved.
-        """
-        logger.info("Force pushing final results")
+    async def push_updates(self, objective_id: str):
+        """Push status.md, error.log, dashboard.md to GitHub"""
+
+        files_to_push = [
+            f'runs/{objective_id}/status.md',
+            f'runs/{objective_id}/error.log',
+            'dashboard.md'
+        ]
 
         try:
-            # We add typical report files
-            files_to_add = ["status.md", "error.log", "dashboard.md", "snapshots/"]
-            # Filter only those that exist
-            existing_files = []
-            for f in files_to_add:
-                 if os.path.exists(os.path.join(self.repo_path, f)):
-                     existing_files.append(f)
+            # 1. Stage files
+            # Note: We need to make sure files exist relative to repo root
+            # Assuming repo_path is root.
 
-            if existing_files:
-                await self._git_add(existing_files)
-                await self._git_commit("Final update - execution complete")
-                await self._git_push()
-                logger.info("✅ Final results pushed")
+            staged_count = 0
+            for file_path in files_to_push:
+                full_path = os.path.join(self.repo_path, file_path)
+                if os.path.exists(full_path):
+                    await self._git_add(file_path)
+                    staged_count += 1
+
+            if staged_count == 0:
+                logger.debug("No files to push")
+                return
+
+            # 2. Get iteration and progress info (stubbed or passed? Method signature doesn't take state)
+            # We will use generic message if state not available
+
+            # 3. Create meaningful commit message
+            commit_msg = (
+                f"Auto-update: {objective_id}\n"
+                f"Timestamp: {datetime.now().isoformat()}"
+            )
+
+            # 4. Commit
+            await self._git_commit(commit_msg)
+
+            # 5. Push
+            await self._git_push(self.branch)
+
+            logger.info(f"Pushed {staged_count} files for {objective_id}")
+
+        except GitError as e:
+            logger.error(f"Git error: {e}")
+            if "conflict" in str(e).lower() or "rejected" in str(e).lower():
+                # Try to pull and retry
+                logger.info("Attempting pull-rebase due to conflict/rejection...")
+                try:
+                    await self._git_pull()
+                    await self._git_push(self.branch)
+                except Exception as inner_e:
+                     logger.error(f"Retry push failed: {inner_e}")
             else:
-                logger.info("No report files found to push.")
+                # Log but don't crash caller
+                pass
 
-        except Exception as e:
-            logger.error(f"Final push failed: {str(e)}")
-            # We don't raise here to avoid crashing the main process at the very end
+    def stop_auto_push_loop(self, objective_id: str):
+        """Stop auto-push loop for objective"""
+        if objective_id in self.running_objectives:
+            self.running_objectives[objective_id] = False
 
-    def stop_auto_push(self) -> None:
-        """Stop the auto-push loop gracefully."""
-        self.is_running = False
-        logger.info("Auto-push loop stopped")
+    # Alias for compatibility with my ObjectiveRunner call
+    def stop_auto_push(self):
+        # Stop all?
+        for k in self.running_objectives:
+            self.running_objectives[k] = False
 
     # ========== GIT OPERATIONS ==========
 
-    async def _run_git_command(self, args: List[str]) -> (int, str, str):
-        """Helper to run git commands asynchronously."""
-        try:
-            process = await asyncio.create_subprocess_exec(
-                "git", *args,
-                cwd=self.repo_path,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
-            )
-            stdout, stderr = await process.communicate()
-            return process.returncode, stdout.decode().strip(), stderr.decode().strip()
-        except Exception as e:
-            logger.error(f"Git command failed: {e}")
-            raise
+    async def _run_git(self, args: List[str]) -> (int, str, str):
+        process = await asyncio.create_subprocess_exec(
+            "git", *args,
+            cwd=self.repo_path,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env={**os.environ, 'GIT_TOKEN': self.github_token} if self.github_token else os.environ
+        )
+        stdout, stderr = await process.communicate()
+        return process.returncode, stdout.decode(errors='replace'), stderr.decode(errors='replace')
 
-    async def _get_changed_files(self) -> list:
-        """
-        Get list of changed files in the repository.
+    async def _git_add(self, file_path: str):
+        """Stage file in git"""
+        rc, out, err = await self._run_git(['add', file_path])
+        if rc != 0:
+            raise GitError(f"git add failed: {err}")
 
-        Returns:
-            List of file paths that have changed
-        """
-        try:
-            returncode, stdout, stderr = await self._run_git_command(["status", "--porcelain"])
+    async def _git_commit(self, message: str):
+        """Commit staged changes"""
+        # Ensure user config
+        await self._run_git(['config', 'user.email', 'bot@gemini-cli'])
+        await self._run_git(['config', 'user.name', 'Gemini CLI Bot'])
 
-            if returncode != 0:
-                logger.warning(f"git status failed: {stderr}")
-                return []
+        rc, out, err = await self._run_git(['commit', '-m', message])
+        if rc != 0 and "nothing to commit" not in out:
+            raise GitError(f"git commit failed: {err}")
 
-            # Parse output: " M file.txt" -> "file.txt"
-            changed = [
-                line[3:].strip() for line in stdout.split('\n')
-                if line.strip()
-            ]
+    async def _git_push(self, branch: str):
+        """Push to remote"""
+        # If using token, we might need to modify remote URL or rely on credential helper
+        # Assuming SSH or Token in ENV
+        rc, out, err = await self._run_git(['push', 'origin', branch])
+        if rc != 0:
+            raise GitError(f"git push failed: {err}")
 
-            return changed
-
-        except Exception as e:
-            logger.error(f"Failed to get changed files: {str(e)}")
-            return []
-
-    async def _git_add(self, files: list) -> None:
-        """Stage files for commit."""
-        try:
-            # Add each file
-            for file in files:
-                await self._run_git_command(["add", file])
-
-            logger.debug(f"Staged {len(files)} files")
-
-        except Exception as e:
-            logger.error(f"git add failed: {str(e)}")
-            raise
-
-    async def _git_commit(self, message: str) -> None:
-        """Create a commit with the given message."""
-        try:
-            # Configure git if needed (local config)
-            # This might be redundant if already configured, but ensures identity
-            await self._run_git_command(["config", "user.email", "actions@gemini-cli.local"])
-            await self._run_git_command(["config", "user.name", "Gemini CLI"])
-
-            # Commit
-            returncode, stdout, stderr = await self._run_git_command(["commit", "-m", message])
-
-            if returncode == 0:
-                logger.info(f"Committed: {message}")
-            elif "nothing to commit" in stdout:
-                logger.debug("Nothing to commit")
-            else:
-                logger.warning(f"git commit warning: {stderr}")
-
-        except Exception as e:
-            logger.error(f"git commit failed: {str(e)}")
-            raise
-
-    async def _git_push(self) -> None:
-        """Push commits to remote repository."""
-        try:
-            # Use GITHUB_TOKEN for authentication if URL is not SSH
-            # Assuming origin is set.
-
-            returncode, stdout, stderr = await self._run_git_command(["push", "origin", self.branch])
-
-            if returncode == 0:
-                logger.info("Pushed to remote")
-            else:
-                logger.error(f"git push failed: {stderr}")
-                # Don't raise here, just log error so loop continues
-
-        except Exception as e:
-            logger.error(f"git push failed: {str(e)}")
-            # Don't raise
-
-    def _create_commit_message(self) -> str:
-        """Create a meaningful commit message."""
-        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        return f"Auto-update: {timestamp}"
+    async def _git_pull(self):
+        """Pull from remote"""
+        rc, out, err = await self._run_git(['pull', '--rebase', 'origin', self.branch])
+        if rc != 0:
+            raise GitError(f"git pull failed: {err}")
