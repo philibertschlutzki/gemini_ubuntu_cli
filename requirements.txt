@@ -11,3 +11,4 @@ aiofiles==23.2.1
 python-json-logger==2.0.7
 pytest
 requests
+PyYAML
