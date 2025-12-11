@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     MEMORY_LIMIT_GB: int = 40
     LOG_DIRECTORY: Path = Path("./logs")
     SNAPSHOT_DIRECTORY: Path = Path("./snapshots")
+    RUNS_DIRECTORY: Path = Path("./runs")
 
     # Execution
     SYSTEM_USER: str = "ubuntu"
