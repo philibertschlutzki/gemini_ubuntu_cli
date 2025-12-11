@@ -1,7 +1,7 @@
 import pytest
 from pathlib import Path
 from src.core.objective_parser import ObjectiveParser
-from src.shared.models import ObjectiveSpec, ObjectiveConfig, SuccessMode, LogLevel
+from src.shared.models import ObjectiveSpec, ObjectiveConfig, SuccessModeEnum, LogLevelEnum
 
 def test_parse_objective(tmp_path):
     content = """# Objective: nginx Performance Tuning
@@ -49,10 +49,10 @@ tags: ["performance", "nginx"]
     assert spec.title == "nginx Performance Tuning"
     assert spec.primary_goal == "Reduce response time from 850ms to < 500ms"
     assert len(spec.success_criteria) == 2
-    assert "Response time < 500ms" in spec.success_criteria
+    assert spec.success_criteria[0].description == "Response time < 500ms"
     assert spec.configuration.max_iterations == 15
-    assert spec.configuration.log_level == LogLevel.INFO
-    assert spec.configuration.success_mode == SuccessMode.ITERATE_ENDLESS
+    assert spec.configuration.log_level == LogLevelEnum.INFO
+    assert spec.configuration.success_mode == SuccessModeEnum.ITERATE_ENDLESS
     assert spec.configuration.pause_on_iteration == 5
     assert spec.dependencies == ["setup_nginx"]
     assert spec.tags == ["performance", "nginx"]
