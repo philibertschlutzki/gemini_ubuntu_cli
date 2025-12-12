@@ -1,45 +1,23 @@
-from typing import List
-from src.shared.models import LearningEntry, ObjectiveSpec
+from typing import Dict, Any
 
 class PromptOptimizer:
-    """Optimizes prompts based on past learnings."""
+    def __init__(self, learnings_store):
+        self.learnings_store = learnings_store
 
-    @staticmethod
-    def enrich_prompt(base_prompt: str, learnings: List[LearningEntry], objective: ObjectiveSpec) -> str:
-        """
-        Injects relevant learnings into the prompt to guide the LLM.
-        """
-        if not learnings:
-            return base_prompt
+    def optimize_prompt_with_learnings(self,
+                                       base_prompt: str,
+                                       objective_context: str) -> str:
+        """Bereichere Prompt mit Learnings"""
 
-        # Format learnings into a string
-        successful_patterns = [l for l in learnings if l.pattern_type == "command_success"]
-        failed_patterns = [l for l in learnings if l.pattern_type == "command_failure"]
+        learnings = self.learnings_store.get_relevant_patterns(objective_context)
 
-        optimization_text = "\n\n### LEARNINGS FROM PAST EXECUTIONS\n"
+        if learnings['successful_patterns']:
+            patterns_section = "\n\nSUCCESSFUL PATTERNS (apply these):\n"
 
-        if successful_patterns:
-            optimization_text += "**Successful Patterns:**\n"
-            # Take top 5 recent unique patterns
-            seen = set()
-            count = 0
-            for p in successful_patterns:
-                if p.successful_action not in seen:
-                    optimization_text += f"- Action: `{p.successful_action}` worked for {p.context}\n"
-                    seen.add(p.successful_action)
-                    count += 1
-                    if count >= 5: break
-            optimization_text += "\n"
+            for i, pattern in enumerate(learnings['successful_patterns'], 1):
+                patterns_section += f"{i}. {pattern['pattern']}\n"
+                patterns_section += f"   Success Rate: {pattern.get('success_rate', 0)*100:.0f}%\n"
 
-        if failed_patterns:
-            optimization_text += "**Failed Approaches (Avoid these):**\n"
-            seen = set()
-            count = 0
-            for p in failed_patterns:
-                if p.successful_action not in seen:
-                    optimization_text += f"- Action: `{p.successful_action}` failed with {p.outcome}\n"
-                    seen.add(p.successful_action)
-                    count += 1
-                    if count >= 3: break
+            base_prompt += patterns_section
 
-        return base_prompt + optimization_text
+        return base_prompt

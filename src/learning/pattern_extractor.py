@@ -1,47 +1,73 @@
-from typing import List, Dict, Any
-from src.shared.models import LearningEntry, ExecutionResult, ObjectiveSpec
+import asyncio
+import json
+import re
+from datetime import datetime
+from typing import Optional, List, Dict
+from src.shared.logger import logger
 
 class PatternExtractor:
-    """Extracts successful patterns from execution history."""
+    def __init__(self, gemini_client):
+        self.gemini_client = gemini_client
 
-    @staticmethod
-    def extract_patterns(objective: ObjectiveSpec, history: List[ExecutionResult]) -> List[LearningEntry]:
-        """
-        Analyzes the execution history to identify successful command patterns.
-        """
-        patterns = []
+    async def extract_pattern_from_success(self,
+                                          objective: str,
+                                          iteration: int,
+                                          action: dict,
+                                          result: dict,
+                                          evaluation: dict) -> Optional[dict]:
+        """Extrahiere Pattern aus erfolgreicher Aktion"""
 
-        # Simple heuristic: If a command had exit_code 0, it's a potential success pattern
-        for result in history:
-            if result.exit_code == 0:
-                # We use the command as the 'pattern' for now.
-                # In a real scenario, we might want to abstract this (e.g. "Install package").
-                # But for exact reproducibility, the command is best.
-                entry = LearningEntry(
-                    pattern_type="command_success",
-                    context=f"Objective: {objective.title}",
-                    successful_action=result.command,
-                    outcome="Success (Exit Code 0)",
-                    confidence=0.8
-                )
-                # We can also add a 'pattern' field if we want a human readable description,
-                # but LearningEntry model might not have it.
-                # We return LearningEntry objects.
-                patterns.append(entry)
+        # Baue Extraction-Prompt für Gemini
+        prompt = f"""Analyze this successful action and extract a reusable pattern:
 
-        return patterns
+OBJECTIVE: {objective}
+ITERATION: {iteration}
 
-    @staticmethod
-    def extract_failed_approaches(objective: ObjectiveSpec, history: List[ExecutionResult]) -> List[LearningEntry]:
-        patterns = []
-        for result in history:
-            if result.exit_code != 0:
-                entry = LearningEntry(
-                    pattern_type="command_failure",
-                    context=f"Objective: {objective.title}",
-                    successful_action=result.command,
-                    outcome=f"Failed (Exit Code {result.exit_code})",
-                    confidence=0.9
-                )
-                patterns.append(entry)
-        return patterns
+ACTION TAKEN:
+Command: {action.get('command')}
+
+RESULT:
+Success: {result.get('success')}
+Output: {str(result.get('output', 'N/A'))[:500]}
+
+EVALUATION:
+Improvement: {evaluation.get('improvement_percentage', 0)}%
+
+TASK: Extract a general pattern that can be applied to similar objectives.
+Format response as JSON with pattern_name, description, applicable_contexts.
+"""
+
+        try:
+            response = await self.gemini_client.call(prompt)
+            pattern_data = self._extract_json(response)
+
+            if not pattern_data:
+                return None
+
+            pattern = {
+                "pattern": pattern_data.get("pattern_name"),
+                "description": pattern_data.get("description"),
+                "applicable_contexts": pattern_data.get("applicable_contexts", []),
+                "success_rate": 1.0,
+                "created_timestamp": datetime.now().isoformat(),
+            }
+
+            logger.info(f"✅ Extracted pattern: {pattern['pattern']}")
+            return pattern
+
+        except Exception as e:
+            logger.error(f"Pattern extraction failed: {str(e)}")
+            return None
+
+    def _extract_json(self, text: str) -> Optional[dict]:
+        """Extrahiere JSON aus Text"""
+
+        json_match = re.search(r'\{.*\}', text, re.DOTALL)
+
+        if not json_match:
+            return None
+
+        try:
+            return json.loads(json_match.group())
+        except json.JSONDecodeError:
+            return None
