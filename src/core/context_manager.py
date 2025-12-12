@@ -4,7 +4,7 @@ Builds the prompt context for Gemini.
 """
 
 from src.shared.models import ObjectiveSpec, SystemState, SuccessCriterion, ExecutionResult
-from typing import Dict, List, Any, Union
+from typing import Dict, List, Any, Union, Optional
 import json
 
 class ContextManager:
@@ -30,7 +30,28 @@ class ContextManager:
             result += f"   Why: {approach.get('recommendation', 'N/A')}\n"
         return result
 
-    def build_full_context(self, objective: ObjectiveSpec, iteration: int, state: SystemState, learnings: Dict[str, Any]) -> str:
+    def format_history(self, history: List[Dict[str, Any]], limit: int = 5) -> str:
+        """Format recent execution history."""
+        if not history:
+            return "No previous actions."
+
+        result = ""
+        # Take last 'limit' entries
+        recent = history[-limit:]
+        for i, entry in enumerate(recent, 1):
+            status = "✅" if entry.get('success') else "❌"
+            result += f"Step {entry.get('iteration')}: {status} {entry.get('action')}\n"
+            result += f"   Result: {str(entry.get('stdout', '')).strip()[:200]}...\n" # Truncate output
+            if entry.get('stderr'):
+                result += f"   Error: {str(entry.get('stderr', '')).strip()[:200]}...\n"
+        return result
+
+    def build_full_context(self,
+                           objective: ObjectiveSpec,
+                           iteration: int,
+                           state: SystemState,
+                           learnings: Dict[str, Any],
+                           history: Optional[List[Dict[str, Any]]] = None) -> str:
         """Build complete prompt for Gemini"""
 
         # Format system state
@@ -42,6 +63,9 @@ class ContextManager:
              # Fallback if state is a dict or other object
              state_json = json.dumps(state, indent=2, default=str)
 
+        # Truncate state if too large?
+        # For now, we trust gemini-2.5-flash context window (1M tokens) is enough.
+
         context = f"""
     Objective: {objective.primary_goal}
 
@@ -51,14 +75,14 @@ class ContextManager:
     FAILED APPROACHES (avoid these):
     {self.format_top_3_failures(learnings)}
 
+    EXECUTION HISTORY (Last 5 steps):
+    {self.format_history(history or [])}
+
     Current System State:
     {state_json}
 
     Your task: Generate next action plan
     """
-
-        # Append detailed instructions and constraints (reused from original logic or kept simple as per prompt)
-        # The prompt requested a specific structure, but we likely need the JSON format instruction for the parser to work.
 
         context += f"""
 
@@ -81,12 +105,29 @@ class ContextManager:
     def build_prompt(self, objective: ObjectiveSpec, current_state: Dict[str, Any],
                     iteration: int, history: List[ExecutionResult], learnings: Dict[str, Any] = None) -> str:
         # Map parameters to new method where possible
-        # We assume current_state is a dict that looks like SystemState or can be dumped
+        # history here is list of ExecutionResult objects, but build_full_context expects list of dicts (from self.execution_history in runner)
 
-        # NOTE: This is a best-effort compatibility layer.
+        history_dicts = []
+        if history:
+            for h in history:
+                if isinstance(h, dict):
+                    history_dicts.append(h)
+                elif hasattr(h, 'dict'):
+                    history_dicts.append(h.dict())
+                else:
+                    # Fallback mapping
+                    history_dicts.append({
+                        'iteration': getattr(h, 'retry_attempt', 0), # Not exact but placeholder
+                        'action': getattr(h, 'command', ''),
+                        'success': getattr(h, 'exit_code', -1) == 0,
+                        'stdout': getattr(h, 'stdout', ''),
+                        'stderr': getattr(h, 'stderr', '')
+                    })
+
         return self.build_full_context(
             objective=objective,
             iteration=iteration,
-            state=current_state, # build_full_context handles dict via json.dumps
-            learnings=learnings or {}
+            state=current_state,
+            learnings=learnings or {},
+            history=history_dicts
         )

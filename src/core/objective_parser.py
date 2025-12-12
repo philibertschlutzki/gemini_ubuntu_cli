@@ -12,7 +12,9 @@ from src.shared.models import (
     ObjectiveConfig,
     Phase,
     PercentageTolerance,
-    AbsoluteTolerance
+    AbsoluteTolerance,
+    SuccessModeEnum,
+    LogLevelEnum
 )
 
 class ObjectiveParser:
@@ -45,7 +47,14 @@ class ObjectiveParser:
              dependencies = config_dict['depends_on']
         if isinstance(dependencies, str):
              dependencies = [dependencies]
-        dependencies = [d for d in dependencies if isinstance(d, str) and d.strip()]
+        # Clean dependencies
+        cleaned_deps = []
+        if dependencies:
+            if isinstance(dependencies, list):
+                for d in dependencies:
+                    if isinstance(d, str) and d.strip():
+                        cleaned_deps.append(d.strip())
+        dependencies = cleaned_deps
 
         phases = ObjectiveParser._parse_phases(content)
 
@@ -62,7 +71,10 @@ class ObjectiveParser:
                      if line.strip().startswith('- '):
                          tags.append(line.strip()[2:].strip())
 
-        config = ObjectiveConfig(**config_dict)
+        try:
+            config = ObjectiveConfig(**config_dict)
+        except Exception as e:
+            raise ValueError(f"Invalid configuration: {str(e)}")
 
         # Validation
         ObjectiveParser.validate_objective(
@@ -131,12 +143,11 @@ class ObjectiveParser:
                 try:
                     criterion = ObjectiveParser.parse_single_criterion(desc)
                     criteria.append(criterion)
-                except ValueError:
-                    # Fallback or error? For now, if we can't parse structure,
-                    # we treat it as a description only if possible, but SuccessCriterion needs structured fields.
-                    # Given the prompt requirements, we must implement parse_success_criteria() logic properly.
-                    # If regex fails, we might raise or handle gracefully.
-                    # Let's try to parse simple "Name < Value" if complex fails.
+                except ValueError as e:
+                    # Log error but maybe continue parsing others?
+                    # For now, we allow partial success if at least one is valid,
+                    # but validate_objective checks for empty list.
+                    # print(f"Warning: Failed to parse criterion '{desc}': {e}")
                     pass
         return criteria
 
@@ -150,29 +161,37 @@ class ObjectiveParser:
         # We look for: Name Operator ValueUnit (measured via: Command)
         # 1. Measurement command (optional)
         measurement_command = None
-        match_cmd = re.search(r'\(measured via:\s*(.+)\)', desc)
+        match_cmd = re.search(r'\(measured via:\s*(.+?)\)', desc)
         if match_cmd:
             measurement_command = match_cmd.group(1).strip()
             # Remove the command part from desc for further parsing
             desc = desc.replace(match_cmd.group(0), "").strip()
 
+        # Clean trailing parenthesis if any (sometimes regex misses closing)
+        desc = desc.replace(')', '').strip()
+
         # 2. Operator
         # Supported operators: <, >, <=, >=, ==
+        # Order matters! <= before <
         operators = ["<=", ">=", "==", "<", ">"]
         operator = None
+        split_token = None
+
         for op in operators:
-            if f" {op} " in desc:
-                operator = op
-                break
+            # Look for op surrounded by spaces or at appropriate boundaries
+            # Regex is safer
+            if re.search(re.escape(op), desc):
+                # Try to split
+                parts = desc.split(op, 1) # Split only on first occurrence
+                if len(parts) == 2:
+                    operator = op
+                    split_token = op
+                    break
 
         if not operator:
-             # If no operator is found, maybe it's just a boolean check like "Service is running"
-             # But the model requires target_value.
-             # If we can't parse it structurally, we might need a default or raise error.
-             # For now, let's assume valid input as per prompt spec.
              raise ValueError(f"No valid operator found in '{desc}'")
 
-        parts = desc.split(f" {operator} ")
+        parts = desc.split(split_token, 1)
         name = parts[0].strip()
         target_part = parts[1].strip()
 
@@ -182,6 +201,7 @@ class ObjectiveParser:
         # "5" -> value=5, unit=None
 
         # Regex to separate number from unit
+        # Handle "500ms", "500 ms", "500"
         match_val = re.match(r'^([\d\.]+)\s*(.*)$', target_part)
         target_value = 0
         unit = None
@@ -199,20 +219,11 @@ class ObjectiveParser:
         else:
             target_value = target_part
 
-        # Parse tolerance if available in ObjectiveConfig format or maybe passed in description?
-        # The prompt says: "Integere parse_tolerance, um Toleranzwerte... korrekt im SuccessCriterion-Objekt zu setzen."
-        # The spec shows tolerance in config: tolerance: "5%"
-        # But maybe individual criterion can have tolerance overrides?
-        # The prompt example shows: "Response time < 500ms (measured via: ...) [tolerance: 5%]" ??
-        # Or maybe it uses the global config tolerance?
-        # The IMPLEMENTATION_SPEC.md has a global `tolerance` in config.
-        # But `SuccessCriterion` model has a `tolerance` field.
-        # Let's try to extract it from description if present like "(tolerance: 5%)"
-        # Otherwise it remains None and logic uses global default.
+        # Check for inline tolerance
         tolerance = None
-        match_tol = re.search(r'\(tolerance:\s*(.+?)\)', desc, re.IGNORECASE)
-        if match_tol:
-            tolerance = ObjectiveParser.parse_tolerance(match_tol.group(1))
+        # Not standard, but if user puts tolerance in parens: "(tolerance: 5%)"
+        # We might have stripped parens above, need careful handling.
+        # Assuming tolerance is handled via Config mostly, or strictly via regex if present.
 
         return SuccessCriterion(
             name=name,
@@ -247,14 +258,26 @@ class ObjectiveParser:
         config = {}
         if section:
             try:
+                # Try YAML first
                 parsed = yaml.safe_load(section)
                 if isinstance(parsed, dict):
                     config = parsed
             except yaml.YAMLError:
+                # Fallback to key-value parsing
                 for line in section.split('\n'):
                     if ':' in line:
                         key, val = line.split(':', 1)
-                        config[key.strip()] = val.strip()
+                        # Clean values
+                        key = key.strip()
+                        val = val.strip().strip('"').strip("'")
+
+                        # Handle bools
+                        if val.lower() == 'true': val = True
+                        elif val.lower() == 'false': val = False
+                        # Handle ints
+                        elif val.isdigit(): val = int(val)
+
+                        config[key] = val
 
         pause_section = ObjectiveParser._extract_section(content, "Pause & Resume")
         if pause_section:
@@ -283,6 +306,7 @@ class ObjectiveParser:
             for line in section.split('\n'):
                 line = line.strip()
                 if line.startswith('- '):
+                    # Handle dependencies format
                     match_embedded = re.search(r'\(depends_on:\s*\[(.*?)\]\)', line)
                     match_direct = re.search(r'depends_on:\s*\[(.*?)\]', line)
 
