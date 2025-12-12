@@ -57,7 +57,9 @@ class ActionExecutor:
 
         # Dangerous patterns to block
         self.dangerous_patterns = [
-            "rm -rf /", "rm -rf /*", "mkfs", "dd if=/dev/zero"
+            "rm -rf /", "rm -rf /*", "mkfs", "dd if=/dev/zero",
+            ":(){ :|:& };:", "wget http", "curl http", # Block unencrypted downloads if desired, but maybe too strict?
+            "> /dev/sda", "> /dev/hda", "mv / /dev/null"
         ]
 
     async def execute_command(self, command: str, with_sudo: bool = False) -> ExecutionResult:

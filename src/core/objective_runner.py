@@ -198,10 +198,11 @@ class ObjectiveRunner:
             objective=self.objective,
             iteration=iteration,
             state=current_state,
-            learnings=learnings
+            learnings=learnings,
+            history=self.execution_history
         )
 
-        # Note: build_full_context might not include history by default in the new implementation if not passed.
+        # Note: build_full_context includes history now.
         # But the prompt for ContextManager didn't explicitly mention history as argument for build_full_context,
         # but the old build_prompt had it.
         # The prompt for ContextManager.build_full_context was simple.
@@ -511,11 +512,23 @@ class ObjectiveRunner:
         # Simplified: $0.20 avg per 1M tokens for estimation
         cost = (tokens_used / 1_000_000) * 0.20
 
+        # Calculate progress percentage
+        progress = int(iteration / self.objective.configuration.max_iterations * 100)
+
+        # Calculate elapsed time
+        elapsed_seconds = self.execution_timer.elapsed()
+        elapsed_str = time.strftime("%H:%M:%S", time.gmtime(elapsed_seconds))
+
+        current_time_str = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
+
         content = f"""# Status: {self.objective.title}
 
+**Objective ID:** {self.run_id}
+**Start Time:** {datetime.fromtimestamp(self.start_time).strftime('%Y-%m-%d %H:%M:%S UTC')}
 **Current Iteration:** {iteration} / {self.objective.configuration.max_iterations}
+**Elapsed:** {elapsed_str}
+**Progress:** {progress}%
 **Status:** {status}
-**Last Update:** {datetime.utcnow().isoformat()}
 
 ## System State
 - CPU: {current_state.cpu_percent}%
@@ -530,10 +543,10 @@ class ObjectiveRunner:
 {detail}
 
 ## Progress
-Progress: {iteration / self.objective.configuration.max_iterations * 100:.0f}%
+Progress: {progress}%
 
 ---
-Last updated: {datetime.utcnow().isoformat()}
+Last Updated: {current_time_str}
 """
         status_file.write_text(content)
         logger.debug(f"Updated status.md at iteration {iteration}")
