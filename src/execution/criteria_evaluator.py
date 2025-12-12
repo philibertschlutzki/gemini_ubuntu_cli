@@ -28,36 +28,18 @@ class CriteriaEvaluator:
 
     async def evaluate(self,
                        objective: ObjectiveSpec,
-                       execution_result: ExecutionResult,
-                       gemini_client: GeminiClient) -> EvaluationResult:
+                       current_state: Union[SystemState, Dict[str, Any]],
+                       execution_result: Optional[ExecutionResult] = None,
+                       gemini_client: Optional[GeminiClient] = None) -> EvaluationResult:
         """
         Comprehensive evaluation of all success criteria.
-        Matches the interface expected by ObjectiveRunner.
+        Delegates to evaluate_with_state.
         """
-        # We need the current state. Since it's not passed, we assume it's implicit or we fetch it?
-        # The prompt snippet passes: objective, execution_result, gemini_client.
-        # But 'evaluate' usually needs the SYSTEM STATE to check against.
-        # However, check_success takes current_state.
-        # If I can't get current_state here, I might have to rely on what's available.
-        # But ObjectiveRunner has the state.
-        # I will assume that the caller will pass current_state if I add it to signature,
-        # OR I should check if I can get it.
-        # Wait, the prompt said:
-        # evaluation = await self.criteria_evaluator.evaluate(
-        #     objective=self.objective,
-        #     execution_result=execution_result,
-        #     gemini_client=self.gemini_async
-        # )
-        # It misses 'current_state'. This is weird for a criteria check.
-        # Unless 'execution_result' contains the state? No, ExecutionResult is command output.
-        # Maybe 'gemini_client' context has it? No.
-        # I will ADD 'current_state' to the signature and update the caller in ObjectiveRunner to pass it.
-        # This is safer.
+        state_dict = current_state
+        if isinstance(current_state, SystemState):
+            state_dict = current_state.model_dump()
 
-        # Wait, I cannot change the PROMPT requirements easily, but I am the one writing ObjectiveRunner.
-        # So I will change ObjectiveRunner to pass current_state.
-
-        raise NotImplementedError("This method should be called with current_state")
+        return await self.evaluate_with_state(objective, state_dict, execution_result)
 
     async def evaluate_with_state(self,
                                   objective: ObjectiveSpec,

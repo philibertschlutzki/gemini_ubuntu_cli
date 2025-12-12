@@ -302,44 +302,23 @@ class ObjectiveRunner:
 
     async def evaluate_success(self, iteration: int) -> bool:
         """
-        Evaluate if success criteria are met using Gemini.
+        Evaluate if success criteria are met using CriteriaEvaluator.
 
         Returns:
             True if all criteria met, False otherwise
         """
         current_state = await self.assess()
 
-        # Build evaluation prompt
-        eval_prompt = f"""
-Evaluate if these success criteria are met:
+        evaluation_result = await self.criteria_evaluator.evaluate(
+            objective=self.objective,
+            current_state=current_state,
+            gemini_client=self.gemini_client
+        )
 
-{self._format_criteria()}
+        # Store latest evaluation result for use in learnings or status updates
+        self.last_evaluation = evaluation_result
 
-Current System State:
-- CPU: {current_state.cpu_percent}%
-- Memory: {current_state.memory_percent}%
-- Disk: {current_state.disk_percent}%
-
-Return JSON:
-{{
-    "criteria_met": true|false,
-    "analysis": "Detailed analysis",
-    "percentage_complete": 0-100,
-    "remaining_work": "What still needs to be done"
-}}
-"""
-
-        response = await self.gemini_client.call_gemini(prompt=eval_prompt)
-
-        try:
-            json_match = re.search(r'\{.*\}', response, re.DOTALL)
-            if json_match:
-                result = json.loads(json_match.group())
-                return result.get('criteria_met', False)
-            return False
-        except:
-            logger.warning("Could not parse evaluation result")
-            return False
+        return evaluation_result.all_criteria_met
 
     async def extract_and_store_learnings(self):
         """Extract learnings from the run using PatternExtractor."""
@@ -348,9 +327,11 @@ Return JSON:
             for i, item in enumerate(self.execution_history):
                 # We look for successful actions (exit code 0)
                 if item.get("exit_code") == 0 and item.get("success", False):
-                    # Mock evaluation for pattern extractor (we could use previous criteria eval if available)
-                    # For now we construct a basic evaluation context
-                    evaluation = {"improvement_percentage": 100} # Placeholder
+                    # Use real evaluation data if available
+                    evaluation = {"improvement_percentage": 100} # Default
+
+                    # If we have criteria results that improved, we could infer better metrics here
+                    # For now, we stick to basic success signal but could be enhanced with before/after metric comparison
 
                     action_context = {
                         "command": item.get("action"),
@@ -522,6 +503,13 @@ Return JSON:
         status_file = self.run_dir / "status.md"
 
         current_state = await self.assess()
+        tokens_used = self.gemini_client.tokens_used
+
+        # Calculate approximate cost
+        # Input: $0.075 / 1M tokens (approx. check actual rate)
+        # Output: $0.30 / 1M tokens
+        # Simplified: $0.20 avg per 1M tokens for estimation
+        cost = (tokens_used / 1_000_000) * 0.20
 
         content = f"""# Status: {self.objective.title}
 
@@ -533,6 +521,10 @@ Return JSON:
 - CPU: {current_state.cpu_percent}%
 - Memory: {current_state.memory_percent}%
 - Disk: {current_state.disk_percent}%
+
+## Metrics
+- Tokens Used: {tokens_used}
+- Estimated Cost: ${cost:.4f}
 
 ## Last Action
 {detail}

@@ -199,13 +199,28 @@ class ObjectiveParser:
         else:
             target_value = target_part
 
+        # Parse tolerance if available in ObjectiveConfig format or maybe passed in description?
+        # The prompt says: "Integere parse_tolerance, um Toleranzwerte... korrekt im SuccessCriterion-Objekt zu setzen."
+        # The spec shows tolerance in config: tolerance: "5%"
+        # But maybe individual criterion can have tolerance overrides?
+        # The prompt example shows: "Response time < 500ms (measured via: ...) [tolerance: 5%]" ??
+        # Or maybe it uses the global config tolerance?
+        # The IMPLEMENTATION_SPEC.md has a global `tolerance` in config.
+        # But `SuccessCriterion` model has a `tolerance` field.
+        # Let's try to extract it from description if present like "(tolerance: 5%)"
+        # Otherwise it remains None and logic uses global default.
+        tolerance = None
+        match_tol = re.search(r'\(tolerance:\s*(.+?)\)', desc, re.IGNORECASE)
+        if match_tol:
+            tolerance = ObjectiveParser.parse_tolerance(match_tol.group(1))
+
         return SuccessCriterion(
             name=name,
             target_value=target_value,
             unit=unit,
             operator=operator,
             measurement_command=measurement_command,
-            tolerance=None # Tolerance parsing is a separate task or needs to be extracted if present
+            tolerance=tolerance
         )
 
     @staticmethod
@@ -289,4 +304,50 @@ class ObjectiveParser:
 
     @staticmethod
     def _parse_phases(content: str) -> List[Phase]:
-        return []
+        """
+        Parses the Execution Strategy section into Phase objects.
+        Example:
+        Phase 1: Baseline & Analysis (30 min)
+        - Measure current state
+        - Identify bottlenecks
+        """
+        section = ObjectiveParser._extract_section(content, "Execution Strategy")
+        if not section:
+            return []
+
+        phases = []
+        current_phase = None
+        current_steps = []
+
+        lines = section.split('\n')
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+
+            # Check for Phase header
+            match_phase = re.match(r'^(?:Phase\s+\d+|Step\s+\d+)[:.]\s*(.+)$', line, re.IGNORECASE)
+            if match_phase:
+                # Save previous phase
+                if current_phase:
+                    phases.append(Phase(
+                        name=current_phase,
+                        description=current_phase, # Use name as description for now
+                        steps=current_steps
+                    ))
+
+                current_phase = match_phase.group(1).strip()
+                current_steps = []
+            elif line.startswith('- '):
+                # Step
+                current_steps.append(line[2:].strip())
+
+        # Save last phase
+        if current_phase:
+            phases.append(Phase(
+                name=current_phase,
+                description=current_phase,
+                steps=current_steps
+            ))
+
+        return phases
