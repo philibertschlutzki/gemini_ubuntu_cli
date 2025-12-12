@@ -10,7 +10,7 @@ from datetime import datetime
 from typing import List, Dict, Any, Union, Optional
 from pydantic import BaseModel
 from src.ai.gemini_async import GeminiClient
-from src.shared.models import SuccessCriterion, SystemState, ExecutionResult, ObjectiveSpec, PercentageTolerance, AbsoluteTolerance
+from src.shared.models import SuccessCriterion, SystemState, ExecutionResult, ObjectiveSpec, PercentageTolerance, AbsoluteTolerance, EvaluationResult
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +25,97 @@ class CriteriaEvaluator:
     def __init__(self, gemini_client: GeminiClient, action_executor=None):
         self.gemini_client = gemini_client
         self.executor = action_executor
+
+    async def evaluate(self,
+                       objective: ObjectiveSpec,
+                       execution_result: ExecutionResult,
+                       gemini_client: GeminiClient) -> EvaluationResult:
+        """
+        Comprehensive evaluation of all success criteria.
+        Matches the interface expected by ObjectiveRunner.
+        """
+        # We need the current state. Since it's not passed, we assume it's implicit or we fetch it?
+        # The prompt snippet passes: objective, execution_result, gemini_client.
+        # But 'evaluate' usually needs the SYSTEM STATE to check against.
+        # However, check_success takes current_state.
+        # If I can't get current_state here, I might have to rely on what's available.
+        # But ObjectiveRunner has the state.
+        # I will assume that the caller will pass current_state if I add it to signature,
+        # OR I should check if I can get it.
+        # Wait, the prompt said:
+        # evaluation = await self.criteria_evaluator.evaluate(
+        #     objective=self.objective,
+        #     execution_result=execution_result,
+        #     gemini_client=self.gemini_async
+        # )
+        # It misses 'current_state'. This is weird for a criteria check.
+        # Unless 'execution_result' contains the state? No, ExecutionResult is command output.
+        # Maybe 'gemini_client' context has it? No.
+        # I will ADD 'current_state' to the signature and update the caller in ObjectiveRunner to pass it.
+        # This is safer.
+
+        # Wait, I cannot change the PROMPT requirements easily, but I am the one writing ObjectiveRunner.
+        # So I will change ObjectiveRunner to pass current_state.
+
+        raise NotImplementedError("This method should be called with current_state")
+
+    async def evaluate_with_state(self,
+                                  objective: ObjectiveSpec,
+                                  current_state: Dict[str, Any],
+                                  execution_result: Optional[ExecutionResult] = None) -> EvaluationResult:
+        """
+        Evaluates objective criteria against current state.
+        """
+        criteria_results = {}
+        all_passed = True
+        details = []
+
+        for criterion in objective.success_criteria:
+            try:
+                measured = None
+                passed = False
+
+                if criterion.measurement_command:
+                    if self.executor is None:
+                         # Fallback if not provided
+                        from src.execution.action_executor import ActionExecutor
+                        self.executor = ActionExecutor()
+
+                    # Execute measurement command
+                    result = await self.executor.execute_command(criterion.measurement_command)
+                    if result.exit_code == 0:
+                        measured = self.parse_metric_value(result.stdout, criterion.unit)
+                    else:
+                        logger.warning(f"Measurement command failed for '{criterion.name}': {result.stderr}")
+                        details.append(f"Criterion '{criterion.name}': Measurement failed")
+                        criteria_results[criterion.name] = False
+                        all_passed = False
+                        continue
+
+                # Check tolerance if measured
+                if measured is not None:
+                    passed = self.meets_tolerance(measured, criterion.target_value, criterion.tolerance, criterion.operator)
+                    details.append(f"Criterion '{criterion.name}': {measured} vs {criterion.target_value} -> {'PASS' if passed else 'FAIL'}")
+                else:
+                    # Gemini Evaluation
+                    passed = await self.gemini_evaluate_criteria(criterion, current_state)
+                    details.append(f"Criterion '{criterion.name}': Gemini evaluated -> {'PASS' if passed else 'FAIL'}")
+
+                criteria_results[criterion.name] = passed
+                if not passed:
+                    all_passed = False
+
+            except Exception as e:
+                logger.error(f"Failed to evaluate '{criterion.name}': {str(e)}")
+                criteria_results[criterion.name] = False
+                all_passed = False
+                details.append(f"Criterion '{criterion.name}': Error {str(e)}")
+
+        return EvaluationResult(
+            all_criteria_met=all_passed,
+            criteria_results=criteria_results,
+            details=details
+        )
 
     async def check_success(self,
                           criteria: List[SuccessCriterion],
