@@ -7,6 +7,7 @@ Handles automatic pushing of status updates to GitHub.
 import asyncio
 import os
 import json
+import re
 import logging
 import subprocess
 from datetime import datetime
@@ -88,29 +89,59 @@ Execution starting...
         with open(f"{self.run_dir}/error.log", 'w') as f:
             f.write(f"[{datetime.now().isoformat()}] INFO - Run initialized\\n")
 
-    async def auto_push_loop(self):
-        """Starte Auto-Push Loop alle 10 Minuten"""
-
-        logger.info("Starting auto-push loop (every 10 minutes)")
+    async def start_auto_push_scheduler(self):
+        """Background task: push every 10 minutes"""
+        logger.info("Starting auto-push scheduler (every 10 minutes)")
 
         while True:
             try:
-                await asyncio.sleep(600)  # 10 Minuten
+                await asyncio.sleep(600)  # 10 minutes
 
-                # Sammle alle zu pushenden Files
+                # Gather all changes
                 files_to_push = self._collect_files_to_push()
 
                 if files_to_push:
+                    # Extract iteration and progress for commit message
+                    iteration, progress = self._get_status_info()
+                    commit_message = f"Auto-update: Iteration {iteration}, Progress {progress}%"
+
                     # Run blocking git operations in a thread
-                    await asyncio.to_thread(self.commit_and_push, files_to_push)
+                    await asyncio.to_thread(self.commit_and_push, files_to_push, commit_message)
                     logger.info(f"✅ Auto-pushed {len(files_to_push)} files")
 
             except asyncio.CancelledError:
-                logger.info("Auto-push loop cancelled")
+                logger.info("Auto-push scheduler cancelled")
                 break
             except Exception as e:
                 logger.error(f"❌ Auto-push failed: {str(e)}")
-                # Nicht kritisch - beim nächsten Mal wieder versuchen
+                # Continue loop despite error
+
+    def _get_status_info(self) -> tuple[str, str]:
+        """Extract iteration and progress from status.md"""
+        iteration = "?"
+        progress = "?"
+        try:
+            status_path = f"{self.run_dir}/status.md"
+            if os.path.exists(status_path):
+                with open(status_path, 'r') as f:
+                    content = f.read()
+                    # Look for "**Current Iteration:** X / Y"
+                    iter_match = re.search(r"\*\*Current Iteration:\*\* (\d+)", content)
+                    if iter_match:
+                        iteration = iter_match.group(1)
+
+                    # Look for "Progress: N%"
+                    prog_match = re.search(r"Progress: (\d+)%", content)
+                    if prog_match:
+                        progress = prog_match.group(1)
+        except Exception as e:
+            logger.warning(f"Failed to parse status info: {e}")
+
+        return iteration, progress
+
+    # Alias for backward compatibility if needed, but start_auto_push_scheduler is preferred
+    async def auto_push_loop(self):
+        await self.start_auto_push_scheduler()
 
     def _collect_files_to_push(self) -> List[str]:
         """Sammle alle modifizierten Files zum Pushen"""

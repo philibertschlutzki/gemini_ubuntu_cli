@@ -7,6 +7,8 @@ import asyncio
 import psutil
 import platform
 import socket
+import json
+import os
 from datetime import datetime
 from src.shared.models import SystemState
 
@@ -79,3 +81,42 @@ class StateAssessor:
             network=network_stats,
             services=services
         )
+
+    async def create_snapshot(self, label: str, run_dir: str):
+        """Save system state snapshot"""
+        # Get current state
+        state = await self.assess()
+
+        # Serialize state
+        # Convert SystemState to dict manually or using model_dump if it's a Pydantic model
+        if hasattr(state, 'model_dump'):
+            state_data = state.model_dump()
+        else:
+            state_data = state.__dict__
+
+        snapshot = {
+            "type": label,
+            "timestamp": datetime.now().isoformat(),
+            "data": state_data
+        }
+
+        # Ensure directory exists
+        snapshots_dir = os.path.join(run_dir, "snapshots")
+        os.makedirs(snapshots_dir, exist_ok=True)
+
+        # Save as JSON
+        filename = f"{label}.json"
+        filepath = os.path.join(snapshots_dir, filename)
+
+        with open(filepath, 'w') as f:
+            json.dump(snapshot, f, indent=2, default=str)
+
+        return filepath
+
+    async def create_before_snapshot(self, run_dir: str):
+        """Save system state BEFORE changes"""
+        return await self.create_snapshot("before", run_dir)
+
+    async def create_after_snapshot(self, run_dir: str):
+        """Save system state AFTER changes"""
+        return await self.create_snapshot("after", run_dir)
