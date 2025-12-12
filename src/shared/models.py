@@ -159,3 +159,9 @@ class DashboardMetrics(BaseModel):
     total_duration_hours: float
     total_cost_usd: float
     success_rate: float
+
+class EvaluationResult(BaseModel):
+    """Result of criteria evaluation"""
+    all_criteria_met: bool
+    criteria_results: Dict[str, bool]
+    details: List[str] = Field(default_factory=list)
