@@ -1,32 +1,33 @@
 # Objectives Management
 
-This directory contains the Markdown files defining the objectives for the Gemini Ubuntu CLI system.
+This directory contains the objectives for the Gemini Ubuntu CLI.
 
-## Usage
+## How to create a new objective
 
-1. **Create a new Objective:**
-   Copy `template.md` to a new file (e.g., `nginx_tuning.md`) and edit it.
+1. Copy the `template.md` file.
+2. Fill in the required fields.
+3. Save the file with a descriptive name (e.g., `nginx_optimization.md`).
 
-2. **Run a specific Objective:**
-   ```bash
-   python -m src.cli.main objectives/nginx_tuning.md
-   ```
+## Format
 
-3. **Run All Objectives:**
-   ```bash
-   python -m src.cli.main run-all
-   ```
+Objectives are defined in Markdown format with specific sections.
 
-## File Structure
+### Sections
 
-- `template.md`: A template with all available configuration options.
-- `*.md`: Your objective definitions.
+- **Primary Goal**: The main objective.
+- **Success Criteria**: A list of criteria that must be met for the objective to be considered successful. Each criterion can have a measurement command.
+- **Configuration**: Settings for the objective execution (e.g., max iterations, timeout).
+- **Execution Strategy**: High-level phases for the execution.
+- **Dependencies**: List of other objectives that must complete successfully before this one starts.
 
-## Dependencies
+## Running Objectives
 
-Dependencies are defined in the YAML configuration or implicitly via order. The scheduler respects `depends_on`.
+To run a single objective:
+```bash
+python -m src.cli.main objectives/your_objective.md
+```
 
-Example:
-```yaml
-depends_on: ["database_setup"]
+To run all objectives (respecting dependencies):
+```bash
+python -m src.cli.main run-all
 ```

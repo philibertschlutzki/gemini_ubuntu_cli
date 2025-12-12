@@ -17,7 +17,7 @@ import psutil
 from src.ai.cost_tracker import CostTracker
 from src.ai.gemini_async import GeminiClient
 from src.ai.token_manager import TokenManager
-from src.core.context_manager import ContextManager
+from src.ai.prompt_builder import PromptBuilder
 from src.core.state_assessor import StateAssessor
 from src.execution.action_executor import ActionExecutor
 from src.execution.criteria_evaluator import CriteriaEvaluator, CriteriaEvaluation
@@ -71,7 +71,7 @@ class ObjectiveRunner:
         self.token_manager = TokenManager(
             max_tokens_per_objective=objective_spec.configuration.max_tokens)
         self.cost_tracker = CostTracker()
-        self.context_manager = ContextManager()
+        self.prompt_builder = PromptBuilder()
         self.learnings_store = LearningsStore()
         self.state_assessor = StateAssessor()
         self.pattern_extractor = PatternExtractor(self.gemini_client)
@@ -177,7 +177,7 @@ class ObjectiveRunner:
     async def build_gemini_context(self, iteration: int) -> str:
         """
         Build comprehensive context for Gemini including learnings.
-        Uses ContextManager.build_full_context.
+        Uses PromptBuilder.build_full_context.
         """
         # 1. Get current system state
         current_state = await self.assess()
@@ -187,8 +187,8 @@ class ObjectiveRunner:
             self.objective.primary_goal
         )
 
-        # 3. Build context using ContextManager
-        context = self.context_manager.build_full_context(
+        # 3. Build context using PromptBuilder
+        context = self.prompt_builder.build_full_context(
             objective=self.objective,
             iteration=iteration,
             state=current_state,
@@ -424,8 +424,12 @@ class ObjectiveRunner:
 
                 # 3g. Check termination
                 if success:
-                    logger.info("✅ All success criteria met! Objective complete.")
-                    break
+                    logger.info("✅ All success criteria met!")
+                    if self.objective.configuration.success_mode == "iterate_endless":
+                        logger.info("🔄 success_mode='iterate_endless': Continuing execution...")
+                    else:
+                        logger.info("🎉 Objective complete.")
+                        break
 
                 # Check token limit
                 if self.gemini_client.tokens_used > self.objective.configuration.max_tokens:
