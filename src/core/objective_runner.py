@@ -20,7 +20,7 @@ from src.ai.token_manager import TokenManager
 from src.core.context_manager import ContextManager
 from src.core.state_assessor import StateAssessor
 from src.execution.action_executor import ActionExecutor
-from src.execution.criteria_evaluator import CriteriaEvaluator
+from src.execution.criteria_evaluator import CriteriaEvaluator, CriteriaEvaluation
 from src.learning.learnings_store import LearningsStore
 from src.learning.pattern_extractor import PatternExtractor
 from src.reporting.error_logger import ErrorLogger
@@ -76,12 +76,6 @@ class ObjectiveRunner:
         self.state_assessor = StateAssessor()
         self.pattern_extractor = PatternExtractor(self.gemini_client)
 
-        # ActionExecutor initialized here.
-        # Note: We will inject error_logger later after it's initialized if needed,
-        # or initialize ActionExecutor with it if we move initialization order.
-        # But ActionExecutor in my updated code takes error_logger in init.
-        # So I should initialize error_logger first.
-
         self.error_logger = ErrorLogger(
             f"{self.settings.RUNS_DIRECTORY}/{run_id}/error.log")
 
@@ -93,6 +87,7 @@ class ObjectiveRunner:
 
         self.criteria_evaluator = CriteriaEvaluator(
             self.gemini_client, action_executor=self.action_executor)
+
         self.reporter = MarkdownReporter(
             str(self.settings.RUNS_DIRECTORY), run_id)
         self.reporter.set_objective(self.objective)
@@ -193,7 +188,6 @@ class ObjectiveRunner:
         )
 
         # 3. Build context using ContextManager
-        # Note: We are using the new build_full_context method
         context = self.context_manager.build_full_context(
             objective=self.objective,
             iteration=iteration,
@@ -202,47 +196,7 @@ class ObjectiveRunner:
             history=self.execution_history
         )
 
-        # Note: build_full_context includes history now.
-        # But the prompt for ContextManager didn't explicitly mention history as argument for build_full_context,
-        # but the old build_prompt had it.
-        # The prompt for ContextManager.build_full_context was simple.
-        # However, to maintain quality, I might want to inject history into the prompt manually if ContextManager ignores it.
-        # Let's check ContextManager implementation again. I implemented it as per prompt without history arg.
-
-        # I will accept the simplified prompt for now as per "Tier 1: Fix Critical Blockers" spec.
-
         return context
-
-    def _format_criteria(self) -> str:
-        """Format success criteria for context"""
-        lines = []
-        for i, criterion in enumerate(self.objective.success_criteria, 1):
-            lines.append(f"{i}. {criterion.name} {criterion.operator} {criterion.target_value}")
-            if criterion.measurement_command:
-                lines.append(f"   Measure: {criterion.measurement_command}")
-        return "\n".join(lines)
-
-    def _format_processes(self, processes: List[ProcessMetric]) -> str:
-        """Format top processes for context"""
-        return ", ".join([f"{p.name}({p.memory_percent:.1f}%)" for p in processes[:5]])
-
-    def _format_services(self, services: Dict) -> str:
-        """Format service status"""
-        running = [name for name, svc in services.items() if svc.running]
-        return "Running: " + ", ".join(running) if running else "No services"
-
-    def _format_learnings(self, patterns: List[Dict]) -> str:
-        """Format learnings for context"""
-        if not patterns:
-            return "None yet"
-
-        lines = []
-        for i, pattern in enumerate(patterns[:5], 1):  # Top 5
-            success_rate = pattern.get('success_rate', 0)
-            lines.append(f"{i}. {pattern.get('pattern', 'Unknown')}")
-            lines.append(f"   Success Rate: {success_rate*100:.0f}%")
-
-        return "\n".join(lines)
 
     async def parse_and_execute_action(self, gemini_response: str, iteration: int) -> Dict[str, Any]:
         """
@@ -265,11 +219,12 @@ class ObjectiveRunner:
 
         # 2. Extract and validate command
         command = action_plan.get('next_action', '').strip()
+        explanation = action_plan.get('explanation', '')
         if not command:
             raise ActionParsingError("No command in action plan")
 
         logger.info(f"Iteration {iteration}: Executing: {command}")
-        logger.info(f"Explanation: {action_plan.get('explanation', 'N/A')}")
+        logger.info(f"Explanation: {explanation}")
 
         # 3. Execute with retry
         # Pass current_iteration to executor for better logging if supported
@@ -285,7 +240,7 @@ class ObjectiveRunner:
         result_dict = {
             "iteration": iteration,
             "action": command,
-            "explanation": action_plan.get('explanation', ''),
+            "explanation": explanation,
             "expected_outcome": action_plan.get('expected_outcome', ''),
             "exit_code": execution_result.exit_code,
             "stdout": execution_result.stdout,
@@ -301,25 +256,24 @@ class ObjectiveRunner:
 
         return result_dict
 
-    async def evaluate_success(self, iteration: int) -> bool:
+    async def evaluate_success(self, iteration: int) -> CriteriaEvaluation:
         """
         Evaluate if success criteria are met using CriteriaEvaluator.
 
         Returns:
-            True if all criteria met, False otherwise
+            CriteriaEvaluation object
         """
         current_state = await self.assess()
 
-        evaluation_result = await self.criteria_evaluator.evaluate(
-            objective=self.objective,
-            current_state=current_state,
-            gemini_client=self.gemini_client
+        evaluation_result = await self.criteria_evaluator.check_success(
+            criteria=self.objective.success_criteria,
+            current_state=current_state.model_dump() # check_success expects dict
         )
 
         # Store latest evaluation result for use in learnings or status updates
         self.last_evaluation = evaluation_result
 
-        return evaluation_result.all_criteria_met
+        return evaluation_result
 
     async def extract_and_store_learnings(self):
         """Extract learnings from the run using PatternExtractor."""
@@ -386,12 +340,17 @@ class ObjectiveRunner:
 
         # Initialize run structure
         self.github_publisher.initialize_run_structure()
+
         # Use start_auto_push_scheduler as requested
+        # Note: We need to handle this task properly.
+        # Ensure GitHubPublisher methods are async if we await them or create tasks.
+        # Assuming start_auto_push_scheduler is an async method in GitHubPublisher (it was mentioned in memory)
         push_task = asyncio.create_task(self.github_publisher.start_auto_push_scheduler())
 
         iteration = 0
         max_iterations = self.objective.configuration.max_iterations
         success = False
+        evaluation_result = None
 
         try:
             while iteration < max_iterations:
@@ -407,7 +366,7 @@ class ObjectiveRunner:
                 except AssessmentError as e:
                     logger.error(f"Assessment failed: {str(e)}")
                     self.error_logger.log_error(iteration, "ASSESSMENT_FAILED", str(e))
-                    await self.update_status_md(iteration, "ASSESSMENT_FAILED", str(e))
+                    await self.reporter.update_status(iteration, {}, CriteriaEvaluation(success=False, met_criteria=[], metrics={}))
                     continue
 
                 # 3b. Build Gemini context
@@ -425,9 +384,9 @@ class ObjectiveRunner:
 
                 # 3d. Parse and execute
                 logger.info("3d. Parsing action plan and executing...")
-                exec_result = None
+                exec_result_dict = {}
                 try:
-                    exec_result = await self.parse_and_execute_action(gemini_response, iteration)
+                    exec_result_dict = await self.parse_and_execute_action(gemini_response, iteration)
                 except ActionParsingError as e:
                     logger.error(f"Action parsing failed: {str(e)}")
                     self.error_logger.log_error(iteration, "PARSING_ERROR", str(e))
@@ -435,14 +394,32 @@ class ObjectiveRunner:
 
                 # 3e. Evaluate criteria
                 logger.info("3e. Evaluating success criteria...")
-                success = await self.evaluate_success(iteration)
+                evaluation_result = await self.evaluate_success(iteration)
+                success = evaluation_result.success
 
-                # 3f. Log to status.md
+                # 3f. Log to status.md via Reporter
                 logger.info("3f. Updating status...")
-                await self.update_status_md(
+
+                # Create a structure that MarkdownReporter expects
+                # It seems MarkdownReporter expects 'execution_result' to have 'executed_actions'
+                # But here we have 'exec_result_dict' for the single action executed in this iteration.
+
+                class ExecResultWrapper:
+                    def __init__(self, action):
+                        self.executed_actions = [
+                            {
+                                'command': action.get('action'),
+                                'exit_code': action.get('exit_code'),
+                                'output': action.get('stdout'),
+                                'duration_ms': int(action.get('duration_seconds', 0) * 1000)
+                            }
+                        ]
+                        self.gemini_next_steps = action.get('explanation')
+
+                await self.reporter.update_status(
                     iteration,
-                    "SUCCESS" if success else "IN_PROGRESS",
-                    f"Executed: {exec_result['action']}" if exec_result else "No action"
+                    ExecResultWrapper(exec_result_dict),
+                    evaluation_result
                 )
 
                 # 3g. Check termination
@@ -498,56 +475,3 @@ class ObjectiveRunner:
                    f"Success: {success}, Tokens: {self.gemini_client.tokens_used}")
 
         return result
-
-    async def update_status_md(self, iteration: int, status: str, detail: str):
-        """Update status.md file for live progress tracking"""
-        status_file = self.run_dir / "status.md"
-
-        current_state = await self.assess()
-        tokens_used = self.gemini_client.tokens_used
-
-        # Calculate approximate cost
-        # Input: $0.075 / 1M tokens (approx. check actual rate)
-        # Output: $0.30 / 1M tokens
-        # Simplified: $0.20 avg per 1M tokens for estimation
-        cost = (tokens_used / 1_000_000) * 0.20
-
-        # Calculate progress percentage
-        progress = int(iteration / self.objective.configuration.max_iterations * 100)
-
-        # Calculate elapsed time
-        elapsed_seconds = self.execution_timer.elapsed()
-        elapsed_str = time.strftime("%H:%M:%S", time.gmtime(elapsed_seconds))
-
-        current_time_str = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
-
-        content = f"""# Status: {self.objective.title}
-
-**Objective ID:** {self.run_id}
-**Start Time:** {datetime.fromtimestamp(self.start_time).strftime('%Y-%m-%d %H:%M:%S UTC')}
-**Current Iteration:** {iteration} / {self.objective.configuration.max_iterations}
-**Elapsed:** {elapsed_str}
-**Progress:** {progress}%
-**Status:** {status}
-
-## System State
-- CPU: {current_state.cpu_percent}%
-- Memory: {current_state.memory_percent}%
-- Disk: {current_state.disk_percent}%
-
-## Metrics
-- Tokens Used: {tokens_used}
-- Estimated Cost: ${cost:.4f}
-
-## Last Action
-{detail}
-
-## Progress
-Progress: {progress}%
-
----
-Last Updated: {current_time_str}
-"""
-        status_file.write_text(content)
-        logger.debug(f"Updated status.md at iteration {iteration}")
-

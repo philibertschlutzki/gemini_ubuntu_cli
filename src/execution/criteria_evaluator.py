@@ -7,10 +7,13 @@ import json
 import re
 import logging
 from datetime import datetime
-from typing import List, Dict, Any, Union, Optional
+from typing import List, Dict, Any, Union, Optional, TYPE_CHECKING
 from pydantic import BaseModel
 from src.ai.gemini_async import GeminiClient
 from src.shared.models import SuccessCriterion, SystemState, ExecutionResult, ObjectiveSpec, PercentageTolerance, AbsoluteTolerance, EvaluationResult
+
+if TYPE_CHECKING:
+    from src.execution.action_executor import ActionExecutor
 
 logger = logging.getLogger(__name__)
 
@@ -22,7 +25,7 @@ class CriteriaEvaluation(BaseModel):
 class CriteriaEvaluator:
     """Evaluates if objective success criteria are met."""
 
-    def __init__(self, gemini_client: GeminiClient, action_executor=None):
+    def __init__(self, gemini_client: GeminiClient, action_executor: 'ActionExecutor'):
         self.gemini_client = gemini_client
         self.executor = action_executor
 
@@ -58,11 +61,6 @@ class CriteriaEvaluator:
                 passed = False
 
                 if criterion.measurement_command:
-                    if self.executor is None:
-                         # Fallback if not provided
-                        from src.execution.action_executor import ActionExecutor
-                        self.executor = ActionExecutor()
-
                     # Execute measurement command
                     result = await self.executor.execute_command(criterion.measurement_command)
                     if result.exit_code == 0:
@@ -106,11 +104,6 @@ class CriteriaEvaluator:
         Evaluate success criteria with detailed reporting.
         Returns a CriteriaEvaluation object.
         """
-        if self.executor is None:
-            # Fallback if not provided, though it should be for shared config
-            from src.execution.action_executor import ActionExecutor
-            self.executor = ActionExecutor()
-
         all_passed = True
         met_criteria = []
         metrics = {}
@@ -140,8 +133,6 @@ class CriteriaEvaluator:
                 else:
                     # Gemini Evaluation
                     passed = await self.gemini_evaluate_criteria(criterion, current_state)
-                    # For Gemini, we might not have a specific metric value unless we parse it from reasoning
-                    # For now, mark as "Verified" or similar if passed
                     metrics[criterion.name] = "Verified" if passed else "Not Met"
 
                 if passed:
