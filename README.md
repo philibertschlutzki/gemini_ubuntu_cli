@@ -37,33 +37,33 @@ Stellen Sie sich vor, Sie geben einem erfahrenen Systemadministrator ein Ziel, a
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
-│ 1. Sie definieren ein Ziel (Objective)                           │
+│ 1. Sie definieren ein Ziel (Objective)                          │
 │    → Markdown-Datei mit klarem, beschreibendem Ziel schreiben   │
 └─────────────────────────────────────────────────────────────────┘
                             ↓
 ┌─────────────────────────────────────────────────────────────────┐
-│ 2. Der KI-Agent übernimmt                                        │
+│ 2. Der KI-Agent übernimmt                                       │
 │    → Agent liest und versteht Ihr Ziel automatisch              │
 └─────────────────────────────────────────────────────────────────┘
                             ↓
 ┌─────────────────────────────────────────────────────────────────┐
-│ 3. Autonome Schleife: Bewerten → Planen → Ausführen → Prüfen   │
-│                                                                   │
-│    Bewerten: Aktueller Systemzustand wird überprüft            │
-│    ↓                                                             │
-│    Planen: KI erstellt Aktionsplan (z.B. Befehle)             │
-│    ↓                                                             │
-│    Ausführen: Befehle werden mit root/sudo-Rechten ausgeführt  │
-│    ↓                                                             │
-│    Prüfen: KI bewertet, ob dem Ziel näher gekommen             │
-│    ↓                                                             │
+│ 3. Autonome Schleife: Bewerten → Planen → Ausführen → Prüfen    │
+│                                                                 │
+│    Bewerten: Aktueller Systemzustand wird überprüft             │
+│    ↓                                                            │
+│    Planen: KI erstellt Aktionsplan (z.B. Befehle)               │
+│    ↓                                                            │
+│    Ausführen: Befehle werden mit root/sudo-Rechten ausgeführt   │
+│    ↓                                                            │
+│    Prüfen: KI bewertet, ob dem Ziel näher gekommen              │
+│    ↓                                                            │
 │    [Wiederholen bis Erfolgskriterien erfüllt oder max. Versuche │
 └─────────────────────────────────────────────────────────────────┘
                             ↓
 ┌─────────────────────────────────────────────────────────────────┐
-│ 4. Protokollierung auf GitHub                                    │
-│    → Jede Aktion wird automatisch dokumentiert                   │
-│    → Live-Dashboard zeigt Fortschritt in Echtzeit                │
+│ 4. Protokollierung auf GitHub                                   │
+│    → Jede Aktion wird automatisch dokumentiert                  │
+│    → Live-Dashboard zeigt Fortschritt in Echtzeit               │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
