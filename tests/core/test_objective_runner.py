@@ -42,22 +42,19 @@ def mock_settings():
 @pytest.mark.asyncio
 async def test_assess_returns_system_state(mock_objective, mock_settings):
     """Test that assess() collects system metrics"""
-    with patch("src.core.objective_runner.psutil") as mock_psutil:
-        mock_psutil.cpu_percent.return_value = 10.0
-        mock_psutil.cpu_count.return_value = 4
-        mock_psutil.virtual_memory().percent = 50.0
-        mock_psutil.virtual_memory().available = 1024 * 1024 * 100
-        mock_psutil.virtual_memory().used = 1024 * 1024 * 100
-        mock_psutil.disk_usage('/').percent = 30.0
-        mock_psutil.disk_usage('/').free = 1024 * 1024 * 1024 * 10
-        mock_psutil.disk_usage('/').used = 1024 * 1024 * 1024 * 10
-        mock_psutil.net_io_counters().bytes_sent = 1000
-        mock_psutil.net_io_counters().bytes_recv = 2000
-        mock_psutil.process_iter.return_value = []
+    # Patch StateAssessor instead of psutil directly because ObjectiveRunner calls StateAssessor
+    with patch("src.core.objective_runner.StateAssessor") as MockStateAssessor:
+        mock_assessor = MockStateAssessor.return_value
+        mock_state = MagicMock()
+        mock_state.cpu_percent = 10.0
+        mock_state.memory_percent = 50.0
+        mock_state.disk_percent = 30.0
+        mock_assessor.assess = AsyncMock(return_value=mock_state)
 
         runner = ObjectiveRunner(mock_objective, mock_settings, "test_run")
-        # Mock _check_service_status since it calls systemctl
-        runner._check_service_status = AsyncMock(return_value={})
+
+        # Override the runner's assessor with our mock instance
+        runner.state_assessor = mock_assessor
 
         state = await runner.assess()
 
@@ -71,24 +68,32 @@ async def test_snapshot_creation_and_comparison(mock_objective, mock_settings, t
     mock_settings.RUNS_DIRECTORY = str(tmp_path)
     runner = ObjectiveRunner(mock_objective, mock_settings, "test_run")
 
-    # Mock assess to return consistent values
-    with patch.object(runner, 'assess') as mock_assess:
-        mock_state = MagicMock()
-        mock_state.cpu_percent = 10.0
-        mock_state.memory_percent = 20.0
-        mock_state.memory_used_mb = 100.0
-        mock_state.disk_percent = 30.0
-        mock_state.disk_used_gb = 10.0
-        mock_state.network_bytes_sent = 1000
-        mock_state.network_bytes_recv = 1000
-        mock_state.processes = []
-        mock_state.services = {}
-        mock_assess.return_value = mock_state
+    # Ensure run directory exists
+    (tmp_path / "test_run" / "snapshots").mkdir(parents=True, exist_ok=True)
+
+    # Mock StateAssessor.create_snapshot instead of full assess logic
+    # because take_snapshot delegates to StateAssessor.create_snapshot
+    with patch.object(runner.state_assessor, 'create_snapshot') as mock_create_snapshot:
+
+        # Side effect to create dummy snapshot files
+        async def create_dummy_snapshot(label, run_dir, action_executor):
+            import json
+            filepath = Path(run_dir) / "snapshots" / f"{label}.json"
+            data = {
+                "cpu_percent": 10.0 if label == "before" else 20.0,
+                "memory_percent": 20.0 if label == "before" else 25.0,
+                "memory_used_mb": 100.0,
+                "disk_percent": 30.0,
+                "network_bytes_sent": 1000,
+                "network_bytes_recv": 1000
+            }
+            with open(filepath, 'w') as f:
+                json.dump(data, f)
+            return filepath
+
+        mock_create_snapshot.side_effect = create_dummy_snapshot
 
         await runner.take_snapshot("before")
-
-        mock_state.cpu_percent = 20.0 # Changed
-        mock_state.memory_percent = 25.0 # Changed
         await runner.take_snapshot("after")
 
         comparison = await runner.compare_snapshots("before", "after")

@@ -157,10 +157,14 @@ class DashboardGenerator:
         updated_match = re.search(r'Last Updated: (.*)$', content, re.MULTILINE)
         data['last_updated'] = updated_match.group(1).strip() if updated_match else ""
 
-        # Dummy data for missing fields in status.md (like cost, tokens)
-        # In a real implementation, these should be saved in a sidecar json or parsed from logs
-        data['tokens_used'] = 0
-        data['cost'] = 0.0
+        # Parse metrics if available
+        # - Tokens Used: {tokens}
+        # - Estimated Cost: ${cost}
+        tokens_match = re.search(r'- Tokens Used: (\d+)', content)
+        data['tokens_used'] = int(tokens_match.group(1)) if tokens_match else 0
+
+        cost_match = re.search(r'- Estimated Cost: \$([\d\.]+)', content)
+        data['cost'] = float(cost_match.group(1)) if cost_match else 0.0
 
         return data
 
