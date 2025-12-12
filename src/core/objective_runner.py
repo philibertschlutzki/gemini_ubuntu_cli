@@ -5,11 +5,15 @@ src/core/objective_runner.py
 The heart of the system - orchestrates the entire objective execution.
 """
 import asyncio
+import json
 import logging
+import re
 import time
 from datetime import datetime
-from typing import Any, Dict, List
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 
+import psutil
 from src.ai.cost_tracker import CostTracker
 from src.ai.gemini_async import GeminiClient
 from src.ai.token_manager import TokenManager
@@ -22,9 +26,11 @@ from src.reporting.error_logger import ErrorLogger
 from src.reporting.github_publisher import GitHubPublisher
 from src.reporting.markdown_reporter import MarkdownReporter
 from src.shared.config import settings
+from src.shared.exceptions import ActionParsingError, AssessmentError
 from src.shared.logger import setup_logging
 from src.shared.models import (ExecutionResult, ExecutionStateEnum,
-                               ExecutionStatus, ObjectiveSpec)
+                               ExecutionStatus, ObjectiveSpec, ProcessMetric,
+                               ServiceStatus, SystemState)
 
 logger = setup_logging(__name__)
 
@@ -46,6 +52,9 @@ class ObjectiveRunner:
         self.run_id = run_id
         self.dry_run = dry_run
 
+        # Determine run directory
+        self.run_dir = Path(settings.RUNS_DIRECTORY) / run_id
+
         # State tracking
         self.iteration = 0
         self.max_iterations = objective_spec.configuration.max_iterations
@@ -53,7 +62,7 @@ class ObjectiveRunner:
         self.success_criteria_met = False
         self.start_time = time.time()
         self.execution_errors: List[str] = []
-        self.execution_history: List[ExecutionResult] = []
+        self.execution_history: List[Dict[str, Any]] = []
         self.iteration_history: List[Dict[str, Any]] = []
 
         # Initialize components
@@ -63,16 +72,29 @@ class ObjectiveRunner:
         self.cost_tracker = CostTracker()
         self.context_manager = ContextManager()
         self.learnings_store = LearningsStore()
-        self.state_assessor = StateAssessor()
+        # self.state_assessor = StateAssessor() # We are implementing assess() directly
+
+        # ActionExecutor initialized here.
+        # Note: We will inject error_logger later after it's initialized if needed,
+        # or initialize ActionExecutor with it if we move initialization order.
+        # But ActionExecutor in my updated code takes error_logger in init.
+        # So I should initialize error_logger first.
+
+        self.error_logger = ErrorLogger(
+            f"{self.settings.RUNS_DIRECTORY}/{run_id}/error.log")
+
         self.action_executor = ActionExecutor(
-            timeout_seconds=objective_spec.configuration.command_timeout)
+            timeout_seconds=objective_spec.configuration.command_timeout,
+            max_retries=objective_spec.configuration.max_retries,
+            error_logger=self.error_logger
+        )
+
         self.criteria_evaluator = CriteriaEvaluator(
             self.gemini_client, action_executor=self.action_executor)
         self.reporter = MarkdownReporter(
             str(self.settings.RUNS_DIRECTORY), run_id)
         self.reporter.set_objective(self.objective)
-        self.error_logger = ErrorLogger(
-            f"{self.settings.RUNS_DIRECTORY}/{run_id}/error.log")
+
         self.github_publisher = GitHubPublisher(
             repo_path=str(self.settings.BASE_DIR),
             github_token=self.settings.GITHUB_TOKEN or "",
@@ -88,208 +110,553 @@ class ObjectiveRunner:
             progress=0.0
         )
         self.paused = False
+        self.execution_timer = self.ExecutionTimer()
 
-    async def run(self) -> Dict[str, Any]:
-        """Main execution loop."""
-        push_task = None
-        iteration = 0
+    class ExecutionTimer:
+        def __init__(self):
+            self.start_time = time.time()
+
+        def elapsed(self):
+            return time.time() - self.start_time
+
+    async def assess(self) -> SystemState:
+        """
+        Gather comprehensive system state for evaluation.
+
+        Collects:
+        - CPU usage (%)
+        - Memory usage (%)
+        - Disk usage (%)
+        - Network I/O
+        - Process list with resources
+        - Service status
+        - Custom metrics from success criteria
+
+        Returns:
+            SystemState with complete metrics
+
+        Raises:
+            AssessmentError: If critical metrics cannot be collected
+        """
         try:
-            self.github_publisher.initialize_run_structure()
-            push_task = asyncio.create_task(
-                self.github_publisher.auto_push_loop())
-            self.current_status.status = ExecutionStateEnum.RUNNING
+            # 1. CPU Metrics
+            cpu_percent = psutil.cpu_percent(interval=1)
+            cpu_count = psutil.cpu_count()
+            # cpu_freq = psutil.cpu_freq() # Not using yet
 
-            if self.dry_run:
-                logger.info("Dry run mode enabled. Skipping execution loop.")
-                return {"success": True, "iterations": 0, "reason": "Dry run"}
+            # 2. Memory Metrics
+            memory = psutil.virtual_memory()
+            # swap = psutil.swap_memory() # Not using yet
 
-            while iteration < self.max_iterations:
-                iteration += 1
-                self.iteration = iteration
-                self.current_status.current_iteration = iteration
-                self.current_status.progress = self.progress
-                logger.info(
-                    f"Starting iteration {iteration}/{self.max_iterations}")
+            # 3. Disk Metrics
+            disk = psutil.disk_usage('/')
 
-                before_state = await self.state_assessor.assess()
-                before_state_dict = before_state.model_dump(by_alias=True)
-                learnings = self.learnings_store.get_relevant_patterns(self.objective.primary_goal)
-                learnings['formatted_patterns'] = "" # Placeholder for now
+            # 4. Network Metrics
+            net_io = psutil.net_io_counters()
 
-                prompt = self.context_manager.build_prompt(
-                    objective=self.objective,
-                    current_state=before_state_dict,
-                    iteration=iteration,
-                    history=self.execution_history[-5:],
-                    learnings=learnings
-                )
-                response = await self.gemini_client.call_gemini(prompt=prompt)
-                action_plan_dict = self.gemini_client.parse_action_plan(
-                    response)
-                execution_results = await self._execute_with_retry(action_plan_dict)
-                last_exec_result = execution_results[-1] if execution_results else None
+            # 5. Process Monitoring
+            processes = []
+            for proc in psutil.process_iter(['pid', 'name', 'cpu_percent', 'memory_percent']):
+                try:
+                    pinfo = proc.as_dict(attrs=['pid', 'name', 'cpu_percent', 'memory_percent'])
+                    if pinfo['memory_percent'] is not None and pinfo['memory_percent'] > 0.1:
+                        processes.append(ProcessMetric(
+                            pid=pinfo['pid'],
+                            name=pinfo['name'],
+                            cpu_percent=pinfo['cpu_percent'] or 0.0,
+                            memory_percent=pinfo['memory_percent']
+                        ))
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    continue
 
-                evaluation = await self.criteria_evaluator.evaluate_with_state(
-                    objective=self.objective,
-                    current_state=before_state_dict,
-                    execution_result=last_exec_result
-                )
-                self.current_status.success_criteria_status = evaluation.criteria_results
-                self.current_status.last_update = datetime.utcnow()
+            # 6. Service Status (common services)
+            services = await self._check_service_status()
 
-                await self.reporter.update_status(
-                    status=self.current_status,
-                    state=before_state_dict,
-                    action_plan=action_plan_dict,
-                    results=execution_results,
-                    learnings=evaluation.details,
-                    measurements={},
-                    max_iterations=self.max_iterations
-                )
-                self.iteration_history.append({
-                    'iteration': iteration,
-                    'actions': action_plan_dict.get('actions', []) if isinstance(action_plan_dict, dict) else [],
-                    'results': execution_results,
-                    'evaluation': evaluation
-                })
+            # 7. Create System State
+            state = SystemState(
+                timestamp=datetime.utcnow(),
+                cpu_percent=cpu_percent,
+                cpu_count=cpu_count,
+                memory_percent=memory.percent,
+                memory_available_mb=memory.available / (1024 * 1024),
+                memory_used_mb=memory.used / (1024 * 1024),
+                disk_percent=disk.percent,
+                disk_available_gb=disk.free / (1024 * 1024 * 1024),
+                disk_used_gb=disk.used / (1024 * 1024 * 1024),
+                network_bytes_sent=net_io.bytes_sent,
+                network_bytes_recv=net_io.bytes_recv,
+                processes=processes,
+                services=services,
+                custom_metrics={}  # Will be filled by parsing success criteria
+            )
 
-                elapsed_minutes = (time.time() - self.start_time) / 60
-                max_time = getattr(
-                    self.objective.configuration, 'max_time_minutes', None)
-                if max_time and elapsed_minutes > max_time:
-                    logger.error(
-                        f"❌ Timeout: {elapsed_minutes:.1f}m > {max_time}m")
-                    self.current_status.status = ExecutionStateEnum.FAILED
-                    self.current_status.errors.append(
-                        f"Timeout after {elapsed_minutes:.1f} minutes")
-                    self._finalize()
-                    return {"success": False, "error": "Timeout"}
+            logger.info(f"System assessment complete: CPU={state.cpu_percent}%, "
+                       f"Memory={state.memory_percent}%, Disk={state.disk_percent}%")
 
-                if evaluation.all_criteria_met:
-                    logger.info(
-                        f"✅ Objective completed in {iteration} iterations")
-                    self.current_status.status = ExecutionStateEnum.COMPLETED
-                    self._finalize()
-                    return {"success": True, "iterations": iteration}
-
-                if self.objective.configuration.pause_on_iteration and \
-                   iteration == self.objective.configuration.pause_on_iteration:
-                    logger.info(
-                        f"Paused at iteration {iteration} as configured")
-                    self.current_status.status = ExecutionStateEnum.PAUSED
-                    self.paused = True
-                    await self.wait_for_resume()
-                    self.current_status.status = ExecutionStateEnum.RUNNING
-
-                if self.objective.configuration.pause_after_error and \
-                   any(r.exit_code != 0 for r in execution_results):
-                    logger.warning(
-                        f"Paused after error in iteration {iteration}")
-                    self.current_status.status = ExecutionStateEnum.PAUSED
-                    self.paused = True
-                    await self.wait_for_resume()
-                    self.current_status.status = ExecutionStateEnum.RUNNING
-
-            logger.warning(
-                f"❌ Max iterations ({self.max_iterations}) reached")
-            self.current_status.status = ExecutionStateEnum.FAILED
-            self._finalize()
-            return {"success": False, "iterations": iteration}
+            return state
 
         except Exception as e:
-            logger.error(
-                f"Fatal error in iteration {iteration}: {e}", exc_info=True)
-            self.current_status.status = ExecutionStateEnum.FAILED
-            self.current_status.errors.append(str(e))
-            # A more generic error logging method would be better here.
-            # For now, using what's available.
-            self.error_logger.log_max_retries_exceeded(
-                command="Fatal Error",
-                iteration=iteration,
-                attempts=1,
-                last_error=str(e)
-            )
-            self._finalize()
-            return {"success": False, "error": str(e)}
+            logger.error(f"Assessment failed: {str(e)}", exc_info=True)
+            raise AssessmentError(f"Failed to assess system state: {str(e)}")
+
+    async def _check_service_status(self) -> Dict[str, ServiceStatus]:
+        """Check status of common services (nginx, mysql, postgres, etc)"""
+        services = {}
+        common_services = ['nginx', 'apache2', 'mysql', 'postgresql', 'docker', 'redis-server']
+
+        for service in common_services:
+            try:
+                # We use action_executor to check service status
+                result = await self.action_executor.execute(f"systemctl is-active {service}")
+                services[service] = ServiceStatus(
+                    name=service,
+                    running=result.exit_code == 0,
+                    status="running" if result.exit_code == 0 else "stopped"
+                )
+            except Exception:
+                services[service] = ServiceStatus(name=service, running=False, status="unknown")
+
+        return services
+
+    async def take_snapshot(self, label: str = "current") -> Dict[str, Any]:
+        """
+        Take a system state snapshot for comparison.
+
+        Args:
+            label: Snapshot label (e.g., "before", "after", "iteration_5")
+
+        Returns:
+            Snapshot as dict
+        """
+        state = await self.assess()
+
+        snapshot = {
+            "label": label,
+            "timestamp": datetime.utcnow().isoformat(),
+            "cpu_percent": state.cpu_percent,
+            "memory_percent": state.memory_percent,
+            "memory_used_mb": state.memory_used_mb,
+            "disk_percent": state.disk_percent,
+            "disk_used_gb": state.disk_used_gb,
+            "network_bytes_sent": state.network_bytes_sent,
+            "network_bytes_recv": state.network_bytes_recv,
+            "processes": [p.model_dump() for p in state.processes[:10]],  # Top 10 processes
+            "services": {k: v.model_dump() for k, v in state.services.items()}
+        }
+
+        # Save to snapshots/ directory
+        snapshots_dir = self.run_dir / "snapshots"
+        snapshots_dir.mkdir(parents=True, exist_ok=True)
+
+        snapshot_file = snapshots_dir / f"{label}.json"
+        with open(snapshot_file, 'w') as f:
+            json.dump(snapshot, f, indent=2, default=str)
+
+        return snapshot
+
+    async def compare_snapshots(self, before_label: str, after_label: str) -> Dict[str, Any]:
+        """
+        Compare two snapshots and compute deltas.
+
+        Returns:
+            Comparison with percentage changes
+        """
+        snapshots_dir = self.run_dir / "snapshots"
+
+        try:
+            with open(snapshots_dir / f"{before_label}.json") as f:
+                before = json.load(f)
+            with open(snapshots_dir / f"{after_label}.json") as f:
+                after = json.load(f)
+
+            return {
+                "cpu_change": after["cpu_percent"] - before["cpu_percent"],
+                "memory_change": after["memory_percent"] - before["memory_percent"],
+                "memory_used_change_mb": after["memory_used_mb"] - before["memory_used_mb"],
+                "disk_change": after["disk_percent"] - before["disk_percent"],
+                "network_sent_change": after["network_bytes_sent"] - before["network_bytes_sent"],
+                "network_recv_change": after["network_bytes_recv"] - before["network_bytes_recv"],
+            }
+        except FileNotFoundError:
+            logger.warning(f"Could not find snapshots to compare: {before_label} vs {after_label}")
+            return {}
+
+    async def build_gemini_context(self, iteration: int) -> str:
+        """
+        Build comprehensive context for Gemini including learnings.
+
+        Includes:
+        - Objective and success criteria
+        - Current system state
+        - Previous iteration results
+        - Successful patterns from 40GB memory
+        - Failed approaches to avoid
+        - Execution history (last N iterations)
+
+        Returns:
+            Formatted context string
+        """
+        # 1. Get current system state
+        current_state = await self.assess()
+
+        # 2. Get successful patterns
+        learnings = self.learnings_store.get_relevant_patterns(
+            self.objective.primary_goal
+        )
+
+        # 3. Get execution history
+        history_lines = []
+        if self.execution_history:
+            recent_iterations = self.execution_history[-5:]  # Last 5 iterations
+            for hist in recent_iterations:
+                history_lines.append(f"- Iteration {hist.get('iteration')}: {hist.get('action')}")
+
+        # 4. Build context
+        context = f"""
+## AUTONOMOUS TASK EXECUTION
+
+**Objective:** {self.objective.title}
+**Primary Goal:** {self.objective.primary_goal}
+
+### Success Criteria
+{self._format_criteria()}
+
+### Current System State (Iteration {iteration})
+- CPU: {current_state.cpu_percent}%
+- Memory: {current_state.memory_percent}% ({current_state.memory_used_mb:.0f}MB used)
+- Disk: {current_state.disk_percent}% ({current_state.disk_used_gb:.1f}GB used)
+- Processes (Top 5): {self._format_processes(current_state.processes[:5])}
+- Services: {self._format_services(current_state.services)}
+
+### Recent Execution History
+{chr(10).join(history_lines) if history_lines else "No previous iterations"}
+
+### SUCCESSFUL PATTERNS (Apply these - success rate shown)
+{self._format_learnings(learnings.get('successful_patterns', []))}
+
+### FAILED APPROACHES (Avoid these - failure rate shown)
+{self._format_learnings(learnings.get('failed_approaches', []))}
+
+### Your Task
+Generate an action plan to progress toward the goal.
+Return a valid JSON object with:
+{{
+    "analysis": "Your analysis of current state",
+    "next_action": "Single most impactful command",
+    "explanation": "Why this action will help",
+    "expected_outcome": "What we expect to see",
+    "confidence": 0.0-1.0
+}}
+
+CONSTRAINTS:
+- Max 1-3 commands per iteration
+- Must be executable on Ubuntu 20.04+
+- Can use sudo/root access
+- Focus on measurable progress toward goal
+- Consider learnings and avoid failed approaches
+"""
+
+        return context
+
+    def _format_criteria(self) -> str:
+        """Format success criteria for context"""
+        lines = []
+        for i, criterion in enumerate(self.objective.success_criteria, 1):
+            lines.append(f"{i}. {criterion.name} {criterion.operator} {criterion.target_value}")
+            if criterion.measurement_command:
+                lines.append(f"   Measure: {criterion.measurement_command}")
+        return "\n".join(lines)
+
+    def _format_processes(self, processes: List[ProcessMetric]) -> str:
+        """Format top processes for context"""
+        return ", ".join([f"{p.name}({p.memory_percent:.1f}%)" for p in processes[:5]])
+
+    def _format_services(self, services: Dict) -> str:
+        """Format service status"""
+        running = [name for name, svc in services.items() if svc.running]
+        return "Running: " + ", ".join(running) if running else "No services"
+
+    def _format_learnings(self, patterns: List[Dict]) -> str:
+        """Format learnings for context"""
+        if not patterns:
+            return "None yet"
+
+        lines = []
+        for i, pattern in enumerate(patterns[:5], 1):  # Top 5
+            success_rate = pattern.get('success_rate', 0)
+            lines.append(f"{i}. {pattern.get('pattern', 'Unknown')}")
+            lines.append(f"   Success Rate: {success_rate*100:.0f}%")
+
+        return "\n".join(lines)
+
+    async def parse_and_execute_action(self, gemini_response: str, iteration: int) -> Dict[str, Any]:
+        """
+        Parse Gemini response and execute actions.
+
+        Returns:
+            Execution result with commands, outputs, and success status
+        """
+        # 1. Parse JSON from response
+        try:
+            # Find JSON in response
+            json_match = re.search(r'\{.*\}', gemini_response, re.DOTALL)
+            if not json_match:
+                raise ActionParsingError("No JSON found in response")
+
+            action_plan = json.loads(json_match.group())
+        except json.JSONDecodeError as e:
+            logger.error(f"Failed to parse Gemini response: {str(e)}")
+            raise ActionParsingError(f"Invalid JSON: {str(e)}")
+
+        # 2. Extract and validate command
+        command = action_plan.get('next_action', '').strip()
+        if not command:
+            raise ActionParsingError("No command in action plan")
+
+        logger.info(f"Iteration {iteration}: Executing: {command}")
+        logger.info(f"Explanation: {action_plan.get('explanation', 'N/A')}")
+
+        # 3. Execute with retry
+        # Pass current_iteration to executor for better logging if supported
+        self.action_executor.current_iteration = iteration
+
+        execution_result = await self.action_executor.execute(
+            command=command,
+            timeout=self.objective.configuration.command_timeout,
+            max_retries=self.objective.configuration.max_retries
+        )
+
+        # 4. Log result
+        result_dict = {
+            "iteration": iteration,
+            "action": command,
+            "explanation": action_plan.get('explanation', ''),
+            "expected_outcome": action_plan.get('expected_outcome', ''),
+            "exit_code": execution_result.exit_code,
+            "stdout": execution_result.stdout,
+            "stderr": execution_result.stderr,
+            "duration_seconds": execution_result.duration_ms / 1000.0,
+            "retries": execution_result.retry_attempt,
+            "success": execution_result.exit_code == 0,
+            "timestamp": datetime.utcnow().isoformat()
+        }
+
+        # Store in history
+        self.execution_history.append(result_dict)
+
+        return result_dict
+
+    async def evaluate_success(self, iteration: int) -> bool:
+        """
+        Evaluate if success criteria are met using Gemini.
+
+        Returns:
+            True if all criteria met, False otherwise
+        """
+        current_state = await self.assess()
+
+        # Build evaluation prompt
+        eval_prompt = f"""
+Evaluate if these success criteria are met:
+
+{self._format_criteria()}
+
+Current System State:
+- CPU: {current_state.cpu_percent}%
+- Memory: {current_state.memory_percent}%
+- Disk: {current_state.disk_percent}%
+
+Return JSON:
+{{
+    "criteria_met": true|false,
+    "analysis": "Detailed analysis",
+    "percentage_complete": 0-100,
+    "remaining_work": "What still needs to be done"
+}}
+"""
+
+        response = await self.gemini_client.call_gemini(prompt=eval_prompt)
+
+        try:
+            json_match = re.search(r'\{.*\}', response, re.DOTALL)
+            if json_match:
+                result = json.loads(json_match.group())
+                return result.get('criteria_met', False)
+            return False
+        except:
+            logger.warning("Could not parse evaluation result")
+            return False
+
+    async def extract_and_store_learnings(self):
+        """Extract learnings from the run."""
+        # Placeholder for now as it's not fully detailed in the prompt task
+        pass
+
+    async def run(self) -> Dict[str, Any]:
+        """
+        Execute objective with full closed-loop control.
+
+        Main execution loop:
+        1. Load objective
+        2. Take initial snapshot
+        3. Loop (max iterations):
+            a. Assess system state
+            b. Build Gemini context with learnings
+            c. Call Gemini API for action plan
+            d. Parse and execute action
+            e. Evaluate success criteria
+            f. Log to status.md
+            g. Check termination conditions
+        4. Finalize and report
+
+        Returns:
+            ExecutionResult with success status and metrics
+        """
+        logger.info(f"Starting objective: {self.objective.title}")
+
+        # Take initial snapshot
+        await self.take_snapshot("before")
+
+        # Initialize run structure
+        self.github_publisher.initialize_run_structure()
+        push_task = asyncio.create_task(self.github_publisher.auto_push_loop())
+
+        iteration = 0
+        max_iterations = self.objective.configuration.max_iterations
+        success = False
+
+        try:
+            while iteration < max_iterations:
+                iteration += 1
+                logger.info(f"\n{'='*60}")
+                logger.info(f"ITERATION {iteration}/{max_iterations}")
+                logger.info(f"{'='*60}\n")
+
+                # 3a. Assess system state
+                logger.info("3a. Assessing system state...")
+                try:
+                    current_state = await self.assess()
+                except AssessmentError as e:
+                    logger.error(f"Assessment failed: {str(e)}")
+                    self.error_logger.log_error(iteration, "ASSESSMENT_FAILED", str(e))
+                    await self.update_status_md(iteration, "ASSESSMENT_FAILED", str(e))
+                    continue
+
+                # 3b. Build Gemini context
+                logger.info("3b. Building Gemini context with learnings...")
+                context = await self.build_gemini_context(iteration)
+
+                # 3c. Call Gemini
+                logger.info("3c. Calling Gemini API...")
+                try:
+                    gemini_response = await self.gemini_client.call_gemini(prompt=context)
+                except Exception as e:
+                    logger.error(f"Gemini API failed: {str(e)}")
+                    self.error_logger.log_error(iteration, "API_ERROR", str(e))
+                    break  # Stop on API error
+
+                # 3d. Parse and execute
+                logger.info("3d. Parsing action plan and executing...")
+                exec_result = None
+                try:
+                    exec_result = await self.parse_and_execute_action(gemini_response, iteration)
+                except ActionParsingError as e:
+                    logger.error(f"Action parsing failed: {str(e)}")
+                    self.error_logger.log_error(iteration, "PARSING_ERROR", str(e))
+                    continue
+
+                # 3e. Evaluate criteria
+                logger.info("3e. Evaluating success criteria...")
+                success = await self.evaluate_success(iteration)
+
+                # 3f. Log to status.md
+                logger.info("3f. Updating status...")
+                await self.update_status_md(
+                    iteration,
+                    "SUCCESS" if success else "IN_PROGRESS",
+                    f"Executed: {exec_result['action']}" if exec_result else "No action"
+                )
+
+                # 3g. Check termination
+                if success:
+                    logger.info("✅ All success criteria met! Objective complete.")
+                    break
+
+                # Check token limit
+                if self.gemini_client.tokens_used > self.objective.configuration.max_tokens:
+                    logger.warning("Token limit exceeded")
+                    break
+
+                # Check pause condition
+                if (self.objective.configuration.pause_on_iteration and
+                    iteration % self.objective.configuration.pause_on_iteration == 0):
+                    logger.info(f"Pausing after iteration {iteration} as configured")
+                    break
+
+                # Brief delay between iterations
+                await asyncio.sleep(1)
+
+        except Exception as e:
+            logger.error(f"Unexpected error in main loop: {str(e)}", exc_info=True)
+            self.error_logger.log_error(iteration, "CRITICAL", str(e))
 
         finally:
-            if push_task:
+             if push_task:
                 push_task.cancel()
                 try:
                     await push_task
                 except asyncio.CancelledError:
                     pass
-            logger.info("Execution finished")
 
-    async def _execute_with_retry(self, action_plan: Dict[str, Any]) -> List[ExecutionResult]:
-        """
-        Execute actions from an action plan with retry logic.
-        """
-        results: List[ExecutionResult] = []
-        actions = action_plan.get('actions', [])
-        if not actions:
-            logger.info("No actions to execute in the current plan.")
-            return results
+        # 4. Finalize
+        logger.info("\nFinalizing execution...")
+        await self.take_snapshot("after")
+        comparison = await self.compare_snapshots("before", "after")
 
-        max_retries = self.objective.configuration.max_retries
+        # Extract learnings
+        await self.extract_and_store_learnings()
 
-        for action in actions:
-            command = action.get('command') if isinstance(
-                action, dict) else action
-            if not command:
-                continue
+        result = {
+            "objective_id": self.objective.title,
+            "success": success,
+            "iterations": iteration,
+            "total_time_seconds": self.execution_timer.elapsed(),
+            "tokens_used": self.gemini_client.tokens_used,
+            "execution_history": self.execution_history,
+            "snapshots": comparison
+        }
 
-            last_result = None
-            for attempt in range(max_retries):
-                logger.info(
-                    f"Executing (attempt {attempt + 1}/{max_retries}): {command}")
-                result = await self.action_executor.execute(command)
-                last_result = result
-                if result.exit_code == 0:
-                    logger.info(f"Command successful: {command}")
-                    results.append(result)
-                    self.execution_history.append(result)
-                    break
-                else:
-                    logger.warning(
-                        f"Command failed (attempt {attempt + 1}/{max_retries}): {command}")
-                    if result.stderr:
-                        logger.warning(f"Stderr: {result.stderr.strip()}")
-                    if attempt < max_retries - 1:
-                        sleep_time = 2 ** attempt
-                        logger.info(f"Retrying in {sleep_time} seconds...")
-                        await asyncio.sleep(sleep_time)
-            else:
-                logger.error(
-                    f"Command failed after {max_retries} attempts: {command}")
-                if last_result:
-                    results.append(last_result)
-                    self.execution_history.append(last_result)
-                if self.stop_on_first_error:
-                    logger.info(
-                        "Stopping execution due to error as configured.")
-                    self.execution_errors.append(
-                        f"Command '{command}' failed after {max_retries} retries.")
-                    break
-        return results
+        logger.info(f"\n✅ Execution complete: {iteration} iterations, "
+                   f"Success: {success}, Tokens: {self.gemini_client.tokens_used}")
 
-    def _finalize(self):
-        """Cleanup on exit."""
-        logger.info("Finalizing run...")
-        pass
+        return result
 
-    @property
-    def progress(self):
-        """Calculate progress in percent."""
-        if self.max_iterations == 0:
-            return 0
-        return min(100, int((self.iteration / self.max_iterations) * 100))
+    async def update_status_md(self, iteration: int, status: str, detail: str):
+        """Update status.md file for live progress tracking"""
+        status_file = self.run_dir / "status.md"
 
-    async def wait_for_resume(self):
-        logger.info("Paused. Waiting for resume...")
-        while self.paused:
-            await asyncio.sleep(1)
-        logger.info("Resumed.")
+        current_state = await self.assess()
 
-    def resume(self):
-        self.paused = False
+        content = f"""# Status: {self.objective.title}
+
+**Current Iteration:** {iteration} / {self.objective.configuration.max_iterations}
+**Status:** {status}
+**Last Update:** {datetime.utcnow().isoformat()}
+
+## System State
+- CPU: {current_state.cpu_percent}%
+- Memory: {current_state.memory_percent}%
+- Disk: {current_state.disk_percent}%
+
+## Last Action
+{detail}
+
+## Progress
+Progress: {iteration / self.objective.configuration.max_iterations * 100:.0f}%
+
+---
+Last updated: {datetime.utcnow().isoformat()}
+"""
+        status_file.write_text(content)
+        logger.debug(f"Updated status.md at iteration {iteration}")
+

@@ -25,6 +25,15 @@ class ErrorLogger:
         """Return formatted timestamp"""
         return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
+    def log_error(self, iteration: int, level: str, message: str):
+        """Generic error logging"""
+        entry = f"""[{self._timestamp()}] {level} - Error at Iteration {iteration}
+  Message: {message}
+
+"""
+        self._write_log(entry)
+        logger.error(f"Logged error: {message[:100]}")
+
     def log_command_error(self,
                          command: str,
                          exit_code: int,
