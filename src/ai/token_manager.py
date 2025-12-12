@@ -1,31 +1,43 @@
-from src.shared.config import settings
 from src.shared.logger import logger
+from typing import Dict
 
 class TokenManager:
-    """Tracks token usage and cost."""
-
-    # Approximate costs for Gemini 1.5 Flash (Example rates)
-    # Input: $0.35 / 1M tokens
-    # Output: $0.70 / 1M tokens
-    COST_INPUT_PER_1M = 0.35
-    COST_OUTPUT_PER_1M = 0.70
-
-    def __init__(self):
+    def __init__(self, max_tokens_per_objective: int = 100000):
+        self.max_tokens_per_objective = max_tokens_per_objective
+        self.tokens_used = 0
         self.input_tokens = 0
         self.output_tokens = 0
 
-    def track_usage(self, input_tok: int, output_tok: int):
-        self.input_tokens += input_tok
-        self.output_tokens += output_tok
-        self.check_budget()
+    def count_input_tokens(self, text: str) -> int:
+        """Approximiere Input-Token Count"""
+        # Rough estimate: 4 chars = 1 token (für Englisch)
+        tokens = len(text) // 4
+        self.input_tokens += tokens
+        self.tokens_used += tokens
+        return tokens
 
-    @property
-    def total_cost(self) -> float:
-        input_cost = (self.input_tokens / 1_000_000) * self.COST_INPUT_PER_1M
-        output_cost = (self.output_tokens / 1_000_000) * self.COST_OUTPUT_PER_1M
-        return input_cost + output_cost
+    def count_output_tokens(self, text: str) -> int:
+        """Zähle Output-Token nach Gemini-Response"""
+        tokens = len(text) // 4
+        self.output_tokens += tokens
+        self.tokens_used += tokens
+        return tokens
 
-    def check_budget(self):
-        if self.total_cost > settings.GEMINI_COST_LIMIT_USD:
-            logger.warning(f"Cost limit exceeded! Current: ${self.total_cost:.4f}, Limit: ${settings.GEMINI_COST_LIMIT_USD}")
-            # Could trigger stop logic
+    def check_limit(self) -> bool:
+        """Prüfe ob Token-Limit überschritten"""
+        if self.tokens_used > self.max_tokens_per_objective:
+            logger.error(f"Token limit exceeded: {self.tokens_used}/{self.max_tokens_per_objective}")
+            return False
+        return True
+
+    def remaining_tokens(self) -> int:
+        return self.max_tokens_per_objective - self.tokens_used
+
+    def get_stats(self) -> Dict[str, int]:
+        return {
+            "total_used": self.tokens_used,
+            "input": self.input_tokens,
+            "output": self.output_tokens,
+            "remaining": self.remaining_tokens(),
+            "limit": self.max_tokens_per_objective
+        }
