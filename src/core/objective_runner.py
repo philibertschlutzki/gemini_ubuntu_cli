@@ -23,6 +23,7 @@ from src.reporting.error_logger import ErrorLogger
 from src.reporting.github_publisher import GitHubPublisher
 from src.ai.gemini_async import GeminiClient
 from src.learning.learnings_store import LearningsStore
+from src.learning.pattern_extractor import PatternExtractor
 from src.shared.models import ExecutionStatus, ObjectiveSpec, ExecutionStateEnum, ExecutionResult, ActionPlan
 from src.shared.logger import setup_logging
 try:
@@ -169,11 +170,19 @@ class ObjectiveRunner:
             state_dict = state.model_dump()
 
             # 2. BUILD Gemini Context
+            # Load learnings
+            learnings_raw = self.learnings_store.load_learnings()
+            # To support formatted learnings in prompt, we pass them as part of learnings dict
+            # or rely on ContextManager to fetch them? ContextManager is pure usually.
+            # I will pass formatted patterns in learnings dict under a special key
+            learnings_raw['formatted_patterns'] = self.learnings_store.get_formatted_patterns()
+
             prompt = self.context_manager.build_prompt(
                 objective=self.objective,
                 current_state=state_dict,
                 iteration=iteration_num,
-                history=self.execution_history[-5:]
+                history=self.execution_history[-5:],
+                learnings=learnings_raw
             )
 
             # 3. CALL Gemini API
@@ -214,6 +223,19 @@ class ObjectiveRunner:
                 evaluation={"overall_success": is_success}
             )
 
+            # 7. LEARN
+            current_results = execution_results
+
+            # If commands were successful (exit code 0), we record them as success patterns.
+            success_patterns = PatternExtractor.extract_patterns(self.objective, current_results)
+            for p in success_patterns:
+                self.learnings_store.record_success(p.model_dump())
+
+            # Failed approaches
+            failed_patterns = PatternExtractor.extract_failed_approaches(self.objective, current_results)
+            for p in failed_patterns:
+                self.learnings_store.record_failure(p.model_dump())
+
             if is_success:
                 return IterationResult.SUCCESS
 
@@ -249,4 +271,3 @@ class ObjectiveRunner:
     async def _finalize_execution(self):
         self.current_status.status = ExecutionStateEnum.COMPLETED if self.success_criteria_met else ExecutionStateEnum.FAILED
         await self.github_publisher.push_updates(self.objective.id)
-

@@ -11,13 +11,19 @@ class ContextManager:
     """Manages the context window and prompt building."""
 
     def build_prompt(self, objective: ObjectiveSpec, current_state: Dict[str, Any],
-                    iteration: int, learnings: Dict[str, Any], history: List[ExecutionResult]) -> str:
+                    iteration: int, history: List[ExecutionResult], learnings: Dict[str, Any] = None) -> str:
         """
         Builds the prompt for the current iteration.
         """
 
-        successful_patterns = self._format_learnings(learnings.get('successful', []))
-        failed_approaches = self._format_learnings(learnings.get('failed', []))
+        # Check if formatted patterns are available
+        successful_patterns_str = "None"
+        if learnings and 'formatted_patterns' in learnings and learnings['formatted_patterns']:
+             successful_patterns_str = learnings['formatted_patterns']
+        elif learnings:
+             successful_patterns_str = self._format_learnings(learnings.get('successful_patterns', []))
+
+        failed_approaches_str = self._format_learnings(learnings.get('failed_approaches', [])) if learnings else "None"
 
         criteria_str = self._format_criteria(objective.success_criteria)
         state_str = self._format_state(current_state)
@@ -41,10 +47,10 @@ HISTORY OF PREVIOUS ACTIONS (This Run):
 {history_str}
 
 SUCCESSFUL PATTERNS TO APPLY (From Memory):
-{successful_patterns}
+{successful_patterns_str}
 
 FAILED APPROACHES TO AVOID (From Memory):
-{failed_approaches}
+{failed_approaches_str}
 
 TASK: Generate the next action plan to achieve the objective.
 You have full sudo/root access.
@@ -92,7 +98,16 @@ Process Summary: {procs}
     def _format_learnings(self, learnings: List[Any]) -> str:
         if not learnings:
             return "None"
-        return "\n".join([str(l) for l in learnings])
+        # If it's a list of dicts/objects, try to be smart
+        formatted = []
+        for l in learnings:
+            if isinstance(l, dict):
+                # Try to extract something meaningful
+                val = l.get('pattern') or l.get('successful_action') or str(l)
+                formatted.append(str(val))
+            else:
+                formatted.append(str(l))
+        return "\n".join(formatted)
 
     def _format_history(self, history: List[ExecutionResult]) -> str:
         if not history:
