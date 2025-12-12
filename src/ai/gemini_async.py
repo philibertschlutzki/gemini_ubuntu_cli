@@ -12,9 +12,14 @@ from typing import Optional, List, Dict, Any
 import google.generativeai as genai
 from google.api_core import exceptions as google_exceptions
 
+from src.ai.cost_tracker import CostTracker
+
 logger = logging.getLogger(__name__)
 
 class GeminiAPIError(Exception):
+    pass
+
+class ContextTooLargeError(GeminiAPIError):
     pass
 
 class GeminiClient:
@@ -25,9 +30,7 @@ class GeminiClient:
         self.model_name = model
         self.max_tokens = max_tokens
 
-        # Mock Token Manager for now, as it's not in the prompt's file list
-        self.token_manager = None
-        self.cost_tracker = None
+        self.cost_tracker = CostTracker()
 
         if not api_key:
              logger.warning("GEMINI_API_KEY is not set.")
@@ -36,47 +39,49 @@ class GeminiClient:
 
         self.model = genai.GenerativeModel(self.model_name)
 
-    async def generate_plan(self, prompt: str) -> str:
-        """Generate action plan using Gemini API"""
-
+    async def call_gemini(self, prompt: str) -> str:
+        """
+        Calls Gemini API with error handling, retries, and cost tracking.
+        Matches the requested structure in the prompt.
+        """
         try:
-            # Build generation config
-            config = genai.types.GenerationConfig(
-                max_output_tokens=8192,
-                temperature=0.7,
-                top_p=0.95
+            # Estimate tokens for request
+            input_tokens = self.estimate_tokens(prompt)
+
+            response = await self._call_with_retry(
+                prompt,
+                genai.types.GenerationConfig(
+                    max_output_tokens=2000,
+                    temperature=0.7,
+                )
             )
 
-            # Call Gemini API
-            # Note: We use generate_content_async.
-            # In case of 429, we retry.
-            response = await self._call_with_retry(prompt, config)
-
-            # Extract text
             response_text = response.text
+            output_tokens = self.estimate_tokens(response_text)
 
-            # Track tokens/cost if metadata available
-            # usage_metadata is available in newer SDKs
+            # Use real usage metadata if available, otherwise estimated
             if hasattr(response, 'usage_metadata'):
-                self._track_usage(response.usage_metadata)
+                input_tokens = response.usage_metadata.prompt_token_count
+                output_tokens = response.usage_metadata.candidates_token_count
 
-            logger.info(f"Gemini generated plan ({len(response_text)} chars)")
+            self.cost_tracker.add_usage(
+                input_tokens=input_tokens,
+                output_tokens=output_tokens
+            )
 
             return response_text
 
-        except google_exceptions.ResourceExhausted as e:
-            # 429 Rate limit
-            logger.warning(f"Rate limit hit: {e}")
-            raise GeminiAPIError("Rate limit hit")
-        except google_exceptions.GoogleAPIError as e:
-            raise GeminiAPIError(f"Gemini API error: {str(e)}")
-        except asyncio.TimeoutError:
-            raise GeminiAPIError("Gemini API timeout")
+        except google_exceptions.InvalidArgument:
+            # Prompt too long?
+            raise ContextTooLargeError("Prompt too large for context window")
+        except google_exceptions.ResourceExhausted:
+            # Should have been handled by _call_with_retry, but if it bubbles up:
+            raise GeminiAPIError("Resource exhausted after retries")
         except Exception as e:
-            raise GeminiAPIError(f"Unexpected Gemini error: {str(e)}")
+            raise GeminiAPIError(f"Gemini API error: {str(e)}")
 
     async def _call_with_retry(self, prompt, config, retries=3):
-        for attempt in range(retries):
+        for attempt in range(1, retries + 1):
             try:
                 response = await self.model.generate_content_async(
                     contents=prompt,
@@ -84,35 +89,35 @@ class GeminiClient:
                 )
                 return response
             except google_exceptions.ResourceExhausted:
-                if attempt < retries - 1:
-                    wait = 5 * (attempt + 1)
-                    logger.warning(f"Rate limit, retrying in {wait}s...")
-                    await asyncio.sleep(wait)
+                if attempt < retries:
+                    wait_time = 2 ** attempt  # Exponential backoff
+                    logger.warning(f"Rate limit hit. Retrying in {wait_time}s...")
+                    await asyncio.sleep(wait_time)
                 else:
                     raise
-            except Exception as e:
-                # Other errors might not be retriable, but network glitches could be.
-                # For now re-raise others.
-                if "500" in str(e) or "503" in str(e):
-                    if attempt < retries - 1:
-                        await asyncio.sleep(2)
-                        continue
+            except Exception:
+                # Re-raise other exceptions immediately or handle specific ones
                 raise
 
-    def _track_usage(self, metadata):
-        """Track token usage."""
-        # Stub for token tracking
-        input_tokens = metadata.prompt_token_count
-        output_tokens = metadata.candidates_token_count
-        logger.debug(f"Tokens: In={input_tokens}, Out={output_tokens}")
+    def estimate_tokens(self, text: str) -> int:
+        """
+        Rough estimation of tokens.
+        """
+        return len(text) // 4
+
+    # --- Backward Compatibility / Existing Methods ---
+
+    async def generate_plan(self, prompt: str) -> str:
+        """Generate action plan using Gemini API (Legacy wrapper around call_gemini)"""
+        return await self.call_gemini(prompt)
 
     async def generate_text(self, prompt: str) -> str:
-        """Simple text generation (alias for generate_plan for now)."""
-        return await self.generate_plan(prompt)
+        """Simple text generation."""
+        return await self.call_gemini(prompt)
 
     async def query(self, prompt: str) -> str:
         """Alias for compatibility."""
-        return await self.generate_plan(prompt)
+        return await self.call_gemini(prompt)
 
     def parse_action_plan(self, response_text: str) -> Dict[str, Any]:
         """Parse action plan from Gemini response"""
@@ -122,21 +127,9 @@ class GeminiClient:
         if json_match:
             try:
                 json_data = json.loads(json_match.group())
-                # Normalize commands/actions key
                 if 'commands' in json_data and 'actions' not in json_data:
-                     # Convert command objects if needed, or just rename key
-                     # The prompt template expects 'actions', but if Gemini returns 'commands'
-                     # we should handle it.
-                     # Prompt Module 3 pseudocode used 'commands'.
-                     # ObjectiveRunner used 'actions'.
-                     # ContextManager prompt asks for "actions".
                      json_data['actions'] = json_data.pop('commands')
 
-                # Check if actions is list of strings or objects?
-                # ContextManager asks for list of objects {command, description}
-                # Module 3 pseudocode parsed command objects.
-
-                # Ensure we return dict with 'actions' list
                 if 'actions' in json_data:
                     return json_data
             except json.JSONDecodeError:
