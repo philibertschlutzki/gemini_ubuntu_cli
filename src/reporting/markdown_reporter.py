@@ -1,8 +1,8 @@
 from datetime import datetime
 import os
 import aiofiles
-from typing import Dict, Any, List
-from src.shared.models import ExecutionStatus, ObjectiveSpec
+from typing import Dict, Any, List, Optional
+from src.shared.models import ExecutionStatus
 
 class MarkdownReporter:
     """Generates and updates Markdown status reports."""
@@ -19,10 +19,13 @@ class MarkdownReporter:
         status: ExecutionStatus,
         state: Dict[str, Any],
         action_plan: Dict[str, Any],
-        results: list
+        results: list,
+        learnings: List[str] = None,
+        measurements: Dict[str, Any] = None,
+        max_iterations: int = 10
     ) -> None:
         """Updates the status.md file."""
-        content = self._generate_markdown(status, state, action_plan, results)
+        content = self._generate_markdown(status, state, action_plan, results, learnings, measurements, max_iterations)
 
         async with aiofiles.open(self.status_file_path, 'w') as f:
             await f.write(content)
@@ -32,39 +35,66 @@ class MarkdownReporter:
         status: ExecutionStatus,
         state: Dict[str, Any],
         action_plan: Dict[str, Any],
-        results: list
+        results: list,
+        learnings: List[str] = None,
+        measurements: Dict[str, Any] = None,
+        max_iterations: int = 10
     ) -> str:
-        now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
 
-        md = f"# Status: {status.objective_id}\n\n"
-        md += f"**Objective ID:** {status.objective_id}  \n"
-        md += f"**Last Updated:** {now}  \n"
-        md += f"**Status:** {status.status.value}  \n"
-        # We assume max_iterations is available, but it's not in ExecutionStatus directly in current model
-        # Just show current iteration
-        md += f"**Iteration:** {status.current_iteration}  \n"
-        md += f"**Progress:** {status.progress}%  \n"
+        # Prepare template variables
+        iteration = status.current_iteration
+        progress = status.progress
+        objective_name = status.objective_id # Use ID as name if not available separately
 
-        md += "\n## Success Criteria Progress\n"
-        # Need to know the objective details or pass them in update_status
-        # For now, listing status if available
+        # Success Criteria Table
+        criteria_rows = ""
         if status.success_criteria_status:
-            md += "| Criterion | Status |\n|---|---|\n"
-            for k, v in status.success_criteria_status.items():
-                md += f"| {k} | {'✅' if v else '❌'} |\n"
-        else:
-            md += "No criteria status available.\n"
+            for criterion, passed in status.success_criteria_status.items():
+                target = "N/A" # Ideally, we'd have the target from the ObjectiveSpec
+                current_val = measurements.get(criterion, "N/A") if measurements else "N/A"
+                status_icon = "✅" if passed else "❌"
+                tolerance = "N/A"
 
-        md += "\n## Last Actions\n"
+                criteria_rows += f"| {criterion} | {target} | {current_val} | {status_icon} | {tolerance} |\n"
+        else:
+            criteria_rows = "| - | - | - | - | - |"
+
+        # Last Actions
+        action_details = ""
         if results:
-            for i, result in enumerate(results):
-                md += f"**Command {i+1}:** `{result.command}`\n"
-                md += f"- Exit Code: {result.exit_code}\n"
-                md += f"- Duration: {result.duration_ms}ms\n\n"
-        elif action_plan:
-             # Show planned actions if no results yet (though update_status called after execution)
-             md += "Executing plan...\n"
+            for result in results:
+                action_details += f"- `{result.command}` (Exit: {result.exit_code})\n"
+        elif action_plan and 'actions' in action_plan:
+            for action in action_plan['actions']:
+                action_details += f"- [PLANNED] `{action.get('command')}`\n"
         else:
-             md += "No recent actions.\n"
+            action_details = "No actions recorded."
 
-        return md
+        # Learnings
+        learnings_text = ""
+        if learnings:
+            for learning in learnings:
+                learnings_text += f"- {learning}\n"
+        else:
+            learnings_text = "No learnings yet."
+
+        template = f"""
+# Status: {objective_name}
+
+Current Iteration: {iteration} / {max_iterations}
+Progress: {progress}%
+
+## Success Criteria
+| Criterion | Target | Current | Status | Tolerance |
+|-----------|--------|---------|--------|-----------|
+{criteria_rows}
+
+## Last Actions
+{action_details}
+
+## Learnings Applied
+{learnings_text}
+
+*(Updated: {datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")})*
+"""
+        return template
