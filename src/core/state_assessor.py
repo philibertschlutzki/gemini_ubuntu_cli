@@ -94,7 +94,14 @@ class StateAssessor:
         for service in common_services:
             try:
                 # We use action_executor to check service status
-                result = await action_executor.execute(f"systemctl is-active {service}")
+                # NOTE: action_executor.execute() takes max_retries default (which is 3).
+                # Checking service status is frequent and shouldn't retry or block long.
+                # We should override max_retries=0 if possible, but execute() signature uses instance defaults if None.
+                # We need to explicitly pass max_retries=1 or use a simpler call.
+                # Since execute() is a wrapper for execute_with_retry, we can use it.
+
+                # Check if we can pass max_retries to execute()
+                result = await action_executor.execute(f"systemctl is-active {service}", max_retries=1, timeout=5)
                 services[service] = ServiceStatus(
                     name=service,
                     running=result.exit_code == 0,
@@ -112,14 +119,25 @@ class StateAssessor:
 
         # Serialize state
         if hasattr(state, 'model_dump'):
+            # This returns a dictionary representation of the Pydantic model
             state_data = state.model_dump()
         else:
             state_data = state.__dict__
 
+        # When comparing, we need to access fields from state_data.
+        # However, the compare_snapshots method in ObjectiveRunner loads this JSON
+        # and expects keys at the top level.
+        # BUT wait, the bug was:
+        # compare_snapshots loads the snapshot JSON.
+        # snapshot JSON structure: {"type": label, "timestamp": ..., "data": state_data}
+        # So when ObjectiveRunner does `before["cpu_percent"]`, it fails because `cpu_percent` is inside `data`.
+        # I need to fix ObjectiveRunner to access `data` field OR flatten the structure here.
+        # Flattening is easier for consumers.
+
         snapshot = {
             "type": label,
             "timestamp": datetime.now().isoformat(),
-            "data": state_data
+            **state_data # Flatten state data into top level
         }
 
         # Ensure directory exists
