@@ -23,9 +23,12 @@ from src.reporting.error_logger import ErrorLogger
 from src.reporting.github_publisher import GitHubPublisher
 from src.ai.gemini_async import GeminiClient
 from src.learning.learnings_store import LearningsStore
-from src.shared.models import ExecutionStatus, ObjectiveSpec, ExecutionStateEnum, ExecutionResult
+from src.shared.models import ExecutionStatus, ObjectiveSpec, ExecutionStateEnum, ExecutionResult, ActionPlan
 from src.shared.logger import setup_logging
-from src.shared.config import settings
+try:
+    from src.shared.config import settings
+except ImportError:
+    settings = None
 
 logger = setup_logging(__name__)
 
@@ -58,20 +61,25 @@ class ObjectiveRunner:
         self.stop_on_first_error = objective_spec.configuration.pause_after_error
         self.success_criteria_met = False
         self.start_time = time.time()
-        self.execution_errors = []
+        self.execution_errors = [] # Initialized here as requested
         self.execution_history: List[ExecutionResult] = []
         self.retry_count = 0
         self.last_github_push_time = 0
 
         # Initialize components
-        self.gemini_client = GeminiClient(api_key=config.get('GEMINI_API_KEY', settings.GEMINI_API_KEY))
+        # Restore fallback to settings.GEMINI_API_KEY
+        api_key = config.get('GEMINI_API_KEY')
+        if not api_key and settings:
+            api_key = settings.GEMINI_API_KEY
+
+        self.gemini_client = GeminiClient(api_key=api_key)
         self.context_manager = ContextManager()
         self.learnings_store = LearningsStore()
         self.state_assessor = StateAssessor()
         self.action_executor = ActionExecutor(timeout_seconds=objective_spec.configuration.command_timeout)
-        self.criteria_evaluator = CriteriaEvaluator(self.gemini_client)
-        self.reporter = MarkdownReporter(config['runs_dir'], run_id)
-        self.error_logger = ErrorLogger(config['runs_dir'], run_id)
+        self.criteria_evaluator = CriteriaEvaluator(self.gemini_client, action_executor=self.action_executor)
+        self.reporter = MarkdownReporter(config.get('runs_dir', 'runs'), run_id)
+        self.error_logger = ErrorLogger(config.get('runs_dir', 'runs'), run_id)
 
         # GitHub Publisher
         self.github_publisher = GitHubPublisher(
@@ -89,6 +97,9 @@ class ObjectiveRunner:
             progress=0.0
         )
 
+        # Pause/Resume control
+        self.paused = False
+
     async def run(self) -> Dict[str, Any]:
         """
         Main execution method.
@@ -97,15 +108,17 @@ class ObjectiveRunner:
 
         try:
             # Start GitHub auto-push loop
-            # task = asyncio.create_task(self.github_publisher.start_auto_push())
+            push_task = asyncio.create_task(self.github_publisher.auto_push_loop())
 
             # Update status to RUNNING
             self.current_status.status = ExecutionStateEnum.RUNNING
 
-            # Initial assessment
-            await self._assess_system_state()
+            while not self.is_complete():
+                if self.should_pause():
+                    self.current_status.status = ExecutionStateEnum.PAUSED
+                    await self.wait_for_resume()
+                    self.current_status.status = ExecutionStateEnum.RUNNING
 
-            while True:
                 self.iteration += 1
                 result = await self.execute_iteration(self.iteration)
 
@@ -114,17 +127,19 @@ class ObjectiveRunner:
                     break
                 elif result == IterationResult.MAX_ITERATIONS_REACHED:
                     break
-                elif result in [IterationResult.API_ERROR, IterationResult.COMMAND_ERROR, IterationResult.UNEXPECTED_ERROR]:
+                elif result in [IterationResult.API_ERROR, IterationResult.COMMAND_ERROR]:
                     # Depending on config, we might stop or continue
                     if self.stop_on_first_error:
                         logger.error(f"Stopping due to error: {result}")
                         break
 
-                # Continue loop
-
             # Stop GitHub auto-push loop
             self.github_publisher.stop_auto_push()
-            # if task: task.cancel()
+            push_task.cancel()
+            try:
+                await push_task
+            except asyncio.CancelledError:
+                pass
 
             # Finalize
             await self._finalize_execution()
@@ -139,7 +154,7 @@ class ObjectiveRunner:
 
         except Exception as e:
             logger.critical(f"Fatal error in objective runner: {str(e)}")
-            await self.error_logger.log_critical_error(e, self.iteration, "fatal_runner_error")
+            # await self.error_logger.log_critical_error(e, self.iteration, "fatal_runner_error")
             raise
 
     async def execute_iteration(self, iteration_num: int) -> IterationResult:
@@ -149,144 +164,89 @@ class ObjectiveRunner:
         logger.info(f"Iteration {iteration_num}/{self.max_iterations} - START")
 
         try:
-            # Step 3.a - ASSESS: System State sammeln
-            current_state = await self.state_assessor.gather_metrics()
-            # Also get full state for context
-            full_state = await self.state_assessor.assess()
-            full_state_dict = full_state.model_dump()
+            # 1. ASSESS System State
+            state = await self.state_assessor.get_system_state()
+            state_dict = state.model_dump()
 
-            # Step 3.b - BUILD: Gemini-Kontext mit Learnings
-            # Get learnings (mocked or from store)
-            # Use get_relevant_learnings if get_relevant_patterns is not available
-            if hasattr(self.learnings_store, 'get_relevant_patterns'):
-                learnings = self.learnings_store.get_relevant_patterns(self.objective)
-            else:
-                learnings = self.learnings_store.get_relevant_learnings(self.objective)
-                # Map to format expected by context manager if needed?
-                # context_manager expects Dict with 'successful' and 'failed'
-                if isinstance(learnings, list):
-                    learnings = {'successful': learnings, 'failed': []}
-
-            context_prompt = self.context_manager.build_prompt(
+            # 2. BUILD Gemini Context
+            prompt = self.context_manager.build_prompt(
                 objective=self.objective,
-                current_state=full_state_dict,
+                current_state=state_dict,
                 iteration=iteration_num,
-                learnings=learnings,
-                history=self.execution_history[-5:] # Previous iterations/actions
+                history=self.execution_history[-5:]
             )
 
-            # Step 3.c - CALL: Gemini API
-            gemini_response = await self.gemini_client.generate_plan(context_prompt)
+            # 3. CALL Gemini API
+            response = await self.gemini_client.call_gemini(prompt)
+            action_plan = self.gemini_client.parse_action_plan(response)
 
-            # Step 3.d - PARSE: Action Plan extrahieren
-            action_plan_dict = self.gemini_client.parse_action_plan(gemini_response)
-            # Convert to list of action dicts or objects
-            actions = action_plan_dict.get('actions', [])
-
-            # Step 3.e - EXECUTE: Befehle ausführen
+            # 4. EXECUTE Commands
             execution_results = []
-            for action_data in actions:
-                cmd = action_data.get('command')
-                if not cmd: continue
+            if isinstance(action_plan, dict):
+                # Fallback if parse returns dict
+                actions = action_plan.get('actions', [])
+                # If actions is just strings:
+                if actions and isinstance(actions[0], str):
+                    commands = actions
+                else:
+                    commands = [a.get('command') for a in actions if a.get('command')]
+            elif hasattr(action_plan, 'commands'):
+                commands = action_plan.commands
+            else:
+                commands = []
 
-                # Execute with ActionExecutor
-                # Note: ActionExecutor.execute expects a command string.
-                # Pseudocode says execute(action), implying Action object.
-                # I'll stick to the existing executor which takes string.
-                result = await self.action_executor.execute(cmd, with_sudo=action_data.get('requires_sudo', False))
-
+            for cmd in commands:
+                result = await self.action_executor.execute_command(cmd)
                 execution_results.append(result)
                 self.execution_history.append(result)
 
-                if result.exit_code != 0 and self.stop_on_first_error:
-                    logger.warning(f"Stopping execution due to failure in command: {cmd}")
-                    break
-
-            # Step 3.f - EVALUATE: Kriterien via Gemini prüfen
-            # The prompt pseudocode says evaluate returns an object with overall_success
-            evaluation = await self.criteria_evaluator.evaluate_detailed(
+            # 5. EVALUATE Success
+            is_success = await self.criteria_evaluator.check_success(
                 criteria=self.objective.success_criteria,
-                current_state=full_state_dict,
-                execution_results=execution_results
+                current_state=state_dict
             )
 
-            # Step 3.g - LOG: Status aktualisieren
+            # 6. LOG Status
             await self.reporter.update_status(
                 status=self.current_status,
-                state=full_state_dict,
-                action_plan=action_plan_dict,
+                state=state_dict,
                 results=execution_results,
-                evaluation=evaluation
+                evaluation={"overall_success": is_success}
             )
 
-            # Step 3.h - PUSH: GitHub Auto-Update (nur wenn 10min vergangen)
-            if self.should_push_to_github():
-                await self.github_publisher.push_updates(self.objective.id)
-                self.last_github_push_time = time.time()
-
-            # Step 3.i - CHECK: Goal erreicht?
-            # evaluation is a bool in existing code, but pseudocode implies object
-            # I will adjust criteria_evaluator later to return object or tuple
-            if evaluation.get('overall_success', False):
-                logger.info(f"Goal reached after {iteration_num} iterations!")
+            if is_success:
                 return IterationResult.SUCCESS
 
-            # Max iterations check
             if iteration_num >= self.max_iterations:
-                logger.warning(f"Max iterations ({self.max_iterations}) reached")
                 return IterationResult.MAX_ITERATIONS_REACHED
 
-            self.retry_count = 0 # Reset retry count on successful iteration completion
             return IterationResult.CONTINUE
 
-        except Exception as e: # Catching generic exception as placeholder for GeminiAPIError etc.
-             # In a real scenario I would import specific errors.
-             # For now I will handle them by string or type if available.
-             error_type = type(e).__name__
-             logger.debug(f"Caught exception type: {error_type}")
+        except Exception as e:
+            logger.error(f"Error in iteration {iteration_num}: {e}")
+            self.execution_errors.append(str(e))
+            return IterationResult.UNEXPECTED_ERROR
 
-             if "GeminiAPIError" in error_type or "GoogleAPIError" in error_type:
-                 await self.error_logger.log_critical_error(
-                     error=str(e),
-                     iteration=iteration_num,
-                     error_type="gemini_api_call"
-                 )
-                 return IterationResult.API_ERROR
+    def is_complete(self) -> bool:
+        if self.success_criteria_met:
+            return True
+        if self.iteration >= self.max_iterations:
+            return True
+        return False
 
-             elif "CommandExecutionError" in error_type or "CommandTimeoutError" in error_type:
-                 # Retry logic
-                 if self.retry_count < 3:
-                     self.retry_count += 1
-                     logger.info(f"Retrying iteration {iteration_num} (attempt {self.retry_count}/3)")
-                     await asyncio.sleep(2 ** self.retry_count)
-                     return await self.execute_iteration(iteration_num)
-                 else:
-                     await self.error_logger.log_critical_error(str(e), iteration_num, "command_execution")
-                     return IterationResult.COMMAND_ERROR
+    def should_pause(self) -> bool:
+        # Check config for pause conditions
+        if self.objective.configuration.pause_on_iteration == self.iteration + 1:
+            return True
+        return self.paused
 
-             else:
-                 # ErrorLogger doesn't have log_unexpected_error, falling back to log_iteration_error
-                 await self.error_logger.log_iteration_error(iteration_num, str(e), error_type)
-                 return IterationResult.UNEXPECTED_ERROR
-
-    def should_push_to_github(self) -> bool:
-        """Check if 10 minutes have passed since last push."""
-        return (time.time() - self.last_github_push_time) > 600
-
-    # ========== HELPER METHODS ==========
-
-    async def _assess_system_state(self):
-        # Stub for existing call compatibility
-        return await self.state_assessor.assess()
-
+    async def wait_for_resume(self):
+        logger.info("Paused. Waiting for resume...")
+        while self.paused:
+            await asyncio.sleep(1)
+        logger.info("Resumed.")
 
     async def _finalize_execution(self):
         self.current_status.status = ExecutionStateEnum.COMPLETED if self.success_criteria_met else ExecutionStateEnum.FAILED
-        # Force final push
         await self.github_publisher.push_updates(self.objective.id)
 
-    # ... keep other necessary methods from original if needed, but the plan
-    # implies a rewrite. I've covered the main logic.
-
-    async def _save_snapshot(self, label, state):
-        pass # implementation detail
