@@ -17,12 +17,13 @@ import psutil
 from src.ai.cost_tracker import CostTracker
 from src.ai.gemini_async import GeminiClient
 from src.ai.token_manager import TokenManager
-from src.ai.prompt_builder import PromptBuilder
+from src.core.context_manager import ContextManager
 from src.core.state_assessor import StateAssessor
 from src.execution.action_executor import ActionExecutor
 from src.execution.criteria_evaluator import CriteriaEvaluator, CriteriaEvaluation
 from src.learning.learnings_store import LearningsStore
 from src.learning.pattern_extractor import PatternExtractor
+from src.reporting.dashboard_generator import DashboardGenerator
 from src.reporting.error_logger import ErrorLogger
 from src.reporting.github_publisher import GitHubPublisher
 from src.reporting.markdown_reporter import MarkdownReporter
@@ -71,8 +72,8 @@ class ObjectiveRunner:
         self.token_manager = TokenManager(
             max_tokens_per_objective=objective_spec.configuration.max_tokens)
         self.cost_tracker = CostTracker()
-        self.prompt_builder = PromptBuilder()
         self.learnings_store = LearningsStore()
+        self.context_manager = ContextManager(self.learnings_store)
         self.state_assessor = StateAssessor()
         self.pattern_extractor = PatternExtractor(self.gemini_client)
 
@@ -177,22 +178,16 @@ class ObjectiveRunner:
     async def build_gemini_context(self, iteration: int) -> str:
         """
         Build comprehensive context for Gemini including learnings.
-        Uses PromptBuilder.build_full_context.
+        Uses ContextManager to build context.
         """
         # 1. Get current system state
         current_state = await self.assess()
 
-        # 2. Get successful patterns
-        learnings = self.learnings_store.get_relevant_patterns(
-            self.objective.primary_goal
-        )
-
-        # 3. Build context using PromptBuilder
-        context = self.prompt_builder.build_full_context(
+        # 2. Build context using ContextManager
+        context = self.context_manager.build_context(
             objective=self.objective,
             iteration=iteration,
             state=current_state,
-            learnings=learnings,
             history=self.execution_history
         )
 
@@ -464,6 +459,20 @@ class ObjectiveRunner:
 
         # Extract learnings
         await self.extract_and_store_learnings()
+
+        # Update Dashboard
+        try:
+            logger.info("Updating Dashboard...")
+            DashboardGenerator().generate_dashboard()
+        except Exception as e:
+            logger.error(f"Failed to generate dashboard: {e}")
+
+        # Final Push to GitHub
+        try:
+            logger.info("Pushing final updates to GitHub...")
+            await self.github_publisher.push_updates(self.objective.title)
+        except Exception as e:
+            logger.error(f"Failed to push final updates: {e}")
 
         result = {
             "objective_id": self.objective.title,
