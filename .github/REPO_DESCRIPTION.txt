@@ -1,0 +1,56 @@
+KURZBESCHREIBUNG FÜR GITHUB ABOUT-FELD:
+
+========================================
+
+Titel:
+Gemini Ubuntu CLI - Autonomous AI System Administrator
+
+Beschreibung (200 Zeichen max):
+Autonomous AI-powered system administrator for Ubuntu. Define goals in Markdown, let the AI agent handle everything. Integrates with Google Gemini API and GitHub.
+
+Alternative Kürzer (max 100 Zeichen):
+Autonomous AI sysadmin for Ubuntu using Gemini & GitHub
+
+========================================
+
+WIE MAN ES INS "ABOUT"-FELD KOPIERT:
+
+1. Gehe zu: https://github.com/philibertschlutzki/gemini_ubuntu_cli/settings
+2. Scroll zu "About" Section (rechts oben)
+3. Klick auf das Edit-Icon (Stift-Symbol)
+4. Kopiere den Text von oben ins "Description"-Feld
+5. Klick "Save changes"
+
+WEITERE OPTIONEN IM SETTINGS:
+
+- Website: (leer lassen oder Link zur Dokumentation)
+- Topics: Folgende Topics hinzufügen:
+  * ai
+  * automation
+  * gemini
+  * devops
+  * system-administration
+  * ubuntu
+  * cli
+  * github-integration
+  * autonomous-agent
+  * kubernetes (optional)
+
+ZUSTANDSIKON (berück) für README):
+Use badge to show project status:
+
+[![Status: Active](https://img.shields.io/badge/Status-Active-brightgreen.svg)]()
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-green.svg)]()
+
+========================================
+
+FARBSTEMMA FÜR README-BADGES:
+
+- Status: brightgreen (Activity)
+- License: blue (Legal)
+- Python: green (Requirement)
+- Tests: yellowgreen (Quality)
+- Issues: red (Activity)
+
+========================================
