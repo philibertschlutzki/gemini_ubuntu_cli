@@ -31,10 +31,23 @@ class ExecutionStateEnum(str, Enum):
 
 # --- Configuration Models ---
 
+class PercentageTolerance(BaseModel):
+    value: float
+
+class AbsoluteTolerance(BaseModel):
+    value: str
+
 class SuccessCriterion(BaseModel):
-    description: str
-    verification_method: str = "gemini_eval"  # e.g., "grep_file", "check_process", "gemini_eval"
-    verification_args: Dict[str, Any] = Field(default_factory=dict)
+    name: str
+    target_value: Union[float, int, str]
+    unit: Optional[str] = None
+    operator: str
+    measurement_command: Optional[str] = None
+    tolerance: Optional[Union[PercentageTolerance, AbsoluteTolerance]] = None
+
+    # Helper to reconstruct the original description if needed for display
+    def __str__(self):
+        return f"{self.name} {self.operator} {self.target_value}{self.unit or ''}"
 
 class Constraint(BaseModel):
     type: str # e.g., "time_limit", "resource_limit"
@@ -96,6 +109,7 @@ class ExecutionResult(BaseModel):
     retry_attempt: int = 0
     timestamp: datetime = Field(default_factory=datetime.utcnow)
     error_message: Optional[str] = None
+    timeout: bool = False
 
 class SystemState(BaseModel):
     """Snapshot of system resources"""
