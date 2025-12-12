@@ -16,6 +16,7 @@ from src.core.objective_parser import ObjectiveParser
 from src.core.objective_runner import ObjectiveRunner
 from src.core.objective_scheduler import ObjectiveScheduler
 from src.shared.models import ObjectiveSpec
+from src.reporting.dashboard_generator import DashboardGenerator
 
 # 2. MAIN FUNCTION
 async def main():
@@ -98,7 +99,12 @@ Examples:
         print(f"❌ Configuration error: {e}")
         sys.exit(1)
 
-    # 4. Command Handling
+    # 4. Start Dashboard Generator (Background)
+    dashboard_generator = DashboardGenerator()
+    dashboard_task = asyncio.create_task(dashboard_generator.auto_generate_dashboard())
+    logger.info("📊 Dashboard generator started")
+
+    # 5. Command Handling
     try:
         if args.command == "run-all":
             # Multi-Objective Execution
@@ -120,12 +126,21 @@ Examples:
     except Exception as e:
         logger.error(f"❌ Execution failed: {e}", exc_info=True)
         sys.exit(1)
+    finally:
+        # Cleanup dashboard task
+        if dashboard_task:
+            dashboard_task.cancel()
+            try:
+                await dashboard_task
+            except asyncio.CancelledError:
+                pass
+        logger.info("📊 Dashboard generator stopped")
 
     logger.info("✅ Execution completed successfully")
     sys.exit(0)
 
 
-# 5. HELPER FUNCTIONS
+# 6. HELPER FUNCTIONS
 
 async def run_single_objective(
     objective_path: Path,
@@ -246,7 +261,7 @@ async def run_all_objectives(
         raise
 
 
-# 6. ENTRY POINT
+# 7. ENTRY POINT
 
 if __name__ == "__main__":
     try:

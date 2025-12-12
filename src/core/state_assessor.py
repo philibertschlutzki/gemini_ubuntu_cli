@@ -10,85 +10,107 @@ import socket
 import json
 import os
 from datetime import datetime
-from src.shared.models import SystemState
+from typing import Dict, List, Optional, TYPE_CHECKING
+from src.shared.models import SystemState, ProcessMetric, ServiceStatus
+
+if TYPE_CHECKING:
+    from src.execution.action_executor import ActionExecutor
 
 class StateAssessor:
     """Collects current system state metrics."""
 
-    async def assess(self) -> SystemState:
+    async def assess(self, action_executor: Optional['ActionExecutor'] = None) -> SystemState:
         """
         Collects comprehensive system state.
+
+        Args:
+            action_executor: Optional executor to check active services.
 
         Returns:
             SystemState object containing metrics.
         """
         # Run potentially blocking I/O in thread pool if needed,
         # but psutil is generally fast enough.
-        # For disk I/O or network scans, async wrapping is good.
 
-        loop = asyncio.get_event_loop()
+        # 1. CPU Metrics
+        cpu_percent = psutil.cpu_percent(interval=1)
+        cpu_count = psutil.cpu_count()
 
-        # Use psutil for metrics
-        cpu_usage = psutil.cpu_percent(interval=0.1)
+        # 2. Memory Metrics
         memory = psutil.virtual_memory()
+
+        # 3. Disk Metrics
         disk = psutil.disk_usage('/')
 
-        # Get uptime
-        boot_time = datetime.fromtimestamp(psutil.boot_time())
-        uptime_delta = datetime.now() - boot_time
-        uptime_str = str(uptime_delta)
-
-        # Process summary (top 5 by CPU)
-        processes = []
-        for proc in psutil.process_iter(['pid', 'name', 'cpu_percent']):
-            try:
-                processes.append(proc.info)
-            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-                pass
-
-        processes.sort(key=lambda p: p['cpu_percent'], reverse=True)
-        top_processes = processes[:5]
-        process_summary = ", ".join([f"{p['name']} ({p['cpu_percent']}%)" for p in top_processes])
-
-        # Network info
+        # 4. Network Metrics
         net_io = psutil.net_io_counters()
-        network_stats = {
-            "bytes_sent": net_io.bytes_sent,
-            "bytes_recv": net_io.bytes_recv
-        }
 
-        # Services (mock for now or basic check)
-        # Real service check requires systemctl which we can run via subprocess
-        # For basic state, we skip heavy shell calls here to keep it fast,
-        # unless requested.
+        # 5. Process Monitoring (Top processes)
+        processes = []
+        for proc in psutil.process_iter(['pid', 'name', 'cpu_percent', 'memory_percent']):
+            try:
+                pinfo = proc.as_dict(attrs=['pid', 'name', 'cpu_percent', 'memory_percent'])
+                # Filter low resource processes to reduce noise
+                if pinfo['memory_percent'] is not None and pinfo['memory_percent'] > 0.1:
+                     processes.append(ProcessMetric(
+                        pid=pinfo['pid'],
+                        name=pinfo['name'],
+                        cpu_percent=pinfo['cpu_percent'] or 0.0,
+                        memory_percent=pinfo['memory_percent']
+                    ))
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+
+        # Sort by memory usage
+        processes.sort(key=lambda p: p.memory_percent, reverse=True)
+
+        # 6. Service Status
         services = {}
+        if action_executor:
+            services = await self._check_service_status(action_executor)
 
         return SystemState(
-            cpu_usage=cpu_usage,
-            memory_usage={
-                "total": memory.total,
-                "available": memory.available,
-                "percent": memory.percent
-            },
-            disk_usage={
-                "total": disk.total,
-                "used": disk.used,
-                "free": disk.free,
-                "percent": disk.percent
-            },
-            process_list_summary=process_summary,
-            uptime=uptime_str,
-            network=network_stats,
-            services=services
+            timestamp=datetime.utcnow(),
+            cpu_percent=cpu_percent,
+            cpu_count=cpu_count,
+            memory_percent=memory.percent,
+            memory_available_mb=memory.available / (1024 * 1024),
+            memory_used_mb=memory.used / (1024 * 1024),
+            disk_percent=disk.percent,
+            disk_available_gb=disk.free / (1024 * 1024 * 1024),
+            disk_used_gb=disk.used / (1024 * 1024 * 1024),
+            network_bytes_sent=net_io.bytes_sent,
+            network_bytes_recv=net_io.bytes_recv,
+            processes=processes[:20], # Keep top 20
+            services=services,
+            custom_metrics={}
         )
 
-    async def create_snapshot(self, label: str, run_dir: str):
+    async def _check_service_status(self, action_executor: 'ActionExecutor') -> Dict[str, ServiceStatus]:
+        """Check status of common services (nginx, mysql, postgres, etc)"""
+        services = {}
+        common_services = ['nginx', 'apache2', 'mysql', 'postgresql', 'docker', 'redis-server']
+
+        for service in common_services:
+            try:
+                # We use action_executor to check service status
+                result = await action_executor.execute(f"systemctl is-active {service}")
+                services[service] = ServiceStatus(
+                    name=service,
+                    running=result.exit_code == 0,
+                    status="running" if result.exit_code == 0 else "stopped"
+                )
+            except Exception:
+                services[service] = ServiceStatus(name=service, running=False, status="unknown")
+
+        return services
+
+    async def create_snapshot(self, label: str, run_dir: str, action_executor: Optional['ActionExecutor'] = None):
         """Save system state snapshot"""
         # Get current state
-        state = await self.assess()
+        state = await self.assess(action_executor)
 
         # Serialize state
-        # Convert SystemState to dict manually or using model_dump if it's a Pydantic model
         if hasattr(state, 'model_dump'):
             state_data = state.model_dump()
         else:
@@ -113,10 +135,10 @@ class StateAssessor:
 
         return filepath
 
-    async def create_before_snapshot(self, run_dir: str):
+    async def create_before_snapshot(self, run_dir: str, action_executor: Optional['ActionExecutor'] = None):
         """Save system state BEFORE changes"""
-        return await self.create_snapshot("before", run_dir)
+        return await self.create_snapshot("before", run_dir, action_executor)
 
-    async def create_after_snapshot(self, run_dir: str):
+    async def create_after_snapshot(self, run_dir: str, action_executor: Optional['ActionExecutor'] = None):
         """Save system state AFTER changes"""
-        return await self.create_snapshot("after", run_dir)
+        return await self.create_snapshot("after", run_dir, action_executor)

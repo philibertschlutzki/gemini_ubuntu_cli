@@ -22,6 +22,7 @@ from src.core.state_assessor import StateAssessor
 from src.execution.action_executor import ActionExecutor
 from src.execution.criteria_evaluator import CriteriaEvaluator
 from src.learning.learnings_store import LearningsStore
+from src.learning.pattern_extractor import PatternExtractor
 from src.reporting.error_logger import ErrorLogger
 from src.reporting.github_publisher import GitHubPublisher
 from src.reporting.markdown_reporter import MarkdownReporter
@@ -73,6 +74,7 @@ class ObjectiveRunner:
         self.context_manager = ContextManager()
         self.learnings_store = LearningsStore()
         self.state_assessor = StateAssessor()
+        self.pattern_extractor = PatternExtractor(self.gemini_client)
 
         # ActionExecutor initialized here.
         # Note: We will inject error_logger later after it's initialized if needed,
@@ -124,74 +126,7 @@ class ObjectiveRunner:
         Gather comprehensive system state using StateAssessor.
         """
         try:
-            # Delegate to state_assessor
-            # However, StateAssessor.assess() currently returns a SystemState with less fields than ObjectiveRunner.assess() was producing
-            # especially services. We need to make sure StateAssessor is fully capable or keep the logic here.
-            # The prompt requested implementing create_before_snapshot in StateAssessor.
-            # The prompt also said "assess() -> Get system state" in the loop.
-            # Let's use the local implementation for now if it's richer, or upgrade StateAssessor.
-            # But wait, I modified StateAssessor to add snapshot methods, but didn't change assess() logic much.
-            # The local assess() here seems better populated with ProcessMetric etc.
-            # I will keep this method here for now as it seems to handle the specific fields needed by SystemState model in this file better.
-
-            # Actually, I should check if I should use StateAssessor.
-            # For "Tier 1: Fix Critical Blockers", step 4 is "state_assessor.py - Snapshots".
-            # Step 2 is "objective_runner.py - Fix Main Loop".
-            # The loop uses self.assess().
-
-            # Let's stick to the current implementation of assess() here as it is robust.
-            pass
-
-            # 1. CPU Metrics
-            cpu_percent = psutil.cpu_percent(interval=1)
-            cpu_count = psutil.cpu_count()
-            # cpu_freq = psutil.cpu_freq() # Not using yet
-
-            # 2. Memory Metrics
-            memory = psutil.virtual_memory()
-            # swap = psutil.swap_memory() # Not using yet
-
-            # 3. Disk Metrics
-            disk = psutil.disk_usage('/')
-
-            # 4. Network Metrics
-            net_io = psutil.net_io_counters()
-
-            # 5. Process Monitoring
-            processes = []
-            for proc in psutil.process_iter(['pid', 'name', 'cpu_percent', 'memory_percent']):
-                try:
-                    pinfo = proc.as_dict(attrs=['pid', 'name', 'cpu_percent', 'memory_percent'])
-                    if pinfo['memory_percent'] is not None and pinfo['memory_percent'] > 0.1:
-                        processes.append(ProcessMetric(
-                            pid=pinfo['pid'],
-                            name=pinfo['name'],
-                            cpu_percent=pinfo['cpu_percent'] or 0.0,
-                            memory_percent=pinfo['memory_percent']
-                        ))
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
-                    continue
-
-            # 6. Service Status (common services)
-            services = await self._check_service_status()
-
-            # 7. Create System State
-            state = SystemState(
-                timestamp=datetime.utcnow(),
-                cpu_percent=cpu_percent,
-                cpu_count=cpu_count,
-                memory_percent=memory.percent,
-                memory_available_mb=memory.available / (1024 * 1024),
-                memory_used_mb=memory.used / (1024 * 1024),
-                disk_percent=disk.percent,
-                disk_available_gb=disk.free / (1024 * 1024 * 1024),
-                disk_used_gb=disk.used / (1024 * 1024 * 1024),
-                network_bytes_sent=net_io.bytes_sent,
-                network_bytes_recv=net_io.bytes_recv,
-                processes=processes,
-                services=services,
-                custom_metrics={}  # Will be filled by parsing success criteria
-            )
+            state = await self.state_assessor.assess(action_executor=self.action_executor)
 
             logger.info(f"System assessment complete: CPU={state.cpu_percent}%, "
                        f"Memory={state.memory_percent}%, Disk={state.disk_percent}%")
@@ -202,69 +137,18 @@ class ObjectiveRunner:
             logger.error(f"Assessment failed: {str(e)}", exc_info=True)
             raise AssessmentError(f"Failed to assess system state: {str(e)}")
 
-    async def _check_service_status(self) -> Dict[str, ServiceStatus]:
-        """Check status of common services (nginx, mysql, postgres, etc)"""
-        services = {}
-        common_services = ['nginx', 'apache2', 'mysql', 'postgresql', 'docker', 'redis-server']
-
-        for service in common_services:
-            try:
-                # We use action_executor to check service status
-                result = await self.action_executor.execute(f"systemctl is-active {service}")
-                services[service] = ServiceStatus(
-                    name=service,
-                    running=result.exit_code == 0,
-                    status="running" if result.exit_code == 0 else "stopped"
-                )
-            except Exception:
-                services[service] = ServiceStatus(name=service, running=False, status="unknown")
-
-        return services
-
     async def take_snapshot(self, label: str = "current") -> Dict[str, Any]:
         """
         Take a system state snapshot for comparison.
-        Wrapper around StateAssessor.create_snapshot if available or local logic.
         """
-        # Since StateAssessor now has create_snapshot logic, we can leverage it,
-        # but we need to ensure the state passed to it is the one we want.
-        # StateAssessor.create_snapshot calls its own assess() method which might be less detailed.
-        # So we might want to manually create it here or update StateAssessor.assess to be better.
-        # For now, to satisfy the prompt "state_assessor.py - Snapshots", we should probably use it.
-        # But to keep existing rich functionality, I will continue using local logic but call it via
-        # StateAssessor if I updated StateAssessor to accept state?
-        # StateAssessor.create_snapshot calls self.assess().
+        filepath = await self.state_assessor.create_snapshot(
+            label=label,
+            run_dir=str(self.run_dir),
+            action_executor=self.action_executor
+        )
 
-        # Let's use the local rich assess() and save it manually as before,
-        # OR better: update StateAssessor to take the state as argument?
-        # No, the interface was: async def create_snapshot(self, label: str, run_dir: str).
-
-        # I'll stick to the existing robust implementation here for now to avoid regression on data quality,
-        # as the prompt requirement for state_assessor was mostly about adding the file save logic.
-
-        state = await self.assess()
-
-        snapshot = {
-            "label": label,
-            "timestamp": datetime.utcnow().isoformat(),
-            "cpu_percent": state.cpu_percent,
-            "memory_percent": state.memory_percent,
-            "memory_used_mb": state.memory_used_mb,
-            "disk_percent": state.disk_percent,
-            "disk_used_gb": state.disk_used_gb,
-            "network_bytes_sent": state.network_bytes_sent,
-            "network_bytes_recv": state.network_bytes_recv,
-            "processes": [p.model_dump() for p in state.processes[:10]],  # Top 10 processes
-            "services": {k: v.model_dump() for k, v in state.services.items()}
-        }
-
-        # Save to snapshots/ directory
-        snapshots_dir = self.run_dir / "snapshots"
-        snapshots_dir.mkdir(parents=True, exist_ok=True)
-
-        snapshot_file = snapshots_dir / f"{label}.json"
-        with open(snapshot_file, 'w') as f:
-            json.dump(snapshot, f, indent=2, default=str)
+        with open(filepath, 'r') as f:
+            snapshot = json.load(f)
 
         return snapshot
 
@@ -458,9 +342,40 @@ Return JSON:
             return False
 
     async def extract_and_store_learnings(self):
-        """Extract learnings from the run."""
-        # Placeholder for now as it's not fully detailed in the prompt task
-        pass
+        """Extract learnings from the run using PatternExtractor."""
+        try:
+            logger.info("Extracting learnings from successful actions...")
+            for i, item in enumerate(self.execution_history):
+                # We look for successful actions (exit code 0)
+                if item.get("exit_code") == 0 and item.get("success", False):
+                    # Mock evaluation for pattern extractor (we could use previous criteria eval if available)
+                    # For now we construct a basic evaluation context
+                    evaluation = {"improvement_percentage": 100} # Placeholder
+
+                    action_context = {
+                        "command": item.get("action"),
+                        "explanation": item.get("explanation")
+                    }
+
+                    result_context = {
+                        "success": True,
+                        "output": item.get("stdout")
+                    }
+
+                    pattern = await self.pattern_extractor.extract_pattern_from_success(
+                        objective=self.objective.title,
+                        iteration=item.get("iteration"),
+                        action=action_context,
+                        result=result_context,
+                        evaluation=evaluation
+                    )
+
+                    if pattern:
+                        self.learnings_store.add_successful_pattern(pattern)
+                        logger.info(f"Stored pattern: {pattern.get('pattern')}")
+
+        except Exception as e:
+            logger.error(f"Failed to extract learnings: {str(e)}")
 
     async def run(self) -> Dict[str, Any]:
         """
