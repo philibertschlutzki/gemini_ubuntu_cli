@@ -29,6 +29,7 @@ class GeminiClient:
         self.api_key = api_key
         self.model_name = model
         self.max_tokens = max_tokens
+        self.tokens_used = 0  # Initialize tokens_used
 
         self.cost_tracker = CostTracker()
 
@@ -63,6 +64,8 @@ class GeminiClient:
             if hasattr(response, 'usage_metadata'):
                 input_tokens = response.usage_metadata.prompt_token_count
                 output_tokens = response.usage_metadata.candidates_token_count
+
+            self.tokens_used += input_tokens + output_tokens
 
             self.cost_tracker.add_usage(
                 input_tokens=input_tokens,

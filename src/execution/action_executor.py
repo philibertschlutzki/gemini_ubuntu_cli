@@ -183,10 +183,6 @@ class ActionExecutor:
                             continue
                         else:
                             # Max retries exceeded due to output mismatch
-                            # We treat this as a failure if we want, or just return result but log warning.
-                            # The prompt says: "if attempt < self.max_retries: ... continue".
-                            # It doesn't explicitly say what to do if max retries hit on output check.
-                            # Implicitly it returns the last result.
                             pass
 
                 # If command failed
@@ -297,5 +293,33 @@ class ActionExecutor:
                 return True
         return False
 
-    # Alias for compatibility if needed, but execute_command is the prompt name
-    execute = execute_command
+    # Alias for compatibility if needed
+    async def execute(self, command: str, timeout: Optional[int] = None, max_retries: Optional[int] = None) -> ExecutionResult:
+        """
+        Execute command with optional override for timeout and retries.
+        This wraps execute_with_retry but allows parameter override.
+        """
+        # If parameters provided, update instance momentarily or just use them
+        # However, execute_with_retry uses self.max_retries.
+        # A cleaner way is to create a new ActionExecutor or modify logic to accept args.
+        # But for now, since execute_with_retry logic is complex, I will update self params if needed
+        # OR better, since I am editing the file, I can just update execute_with_retry to accept overrides.
+
+        # But I must be careful not to break existing calls.
+
+        # Let's see: execute_with_retry(self, action: Union[Dict[str, str], str])
+
+        original_max_retries = self.max_retries
+        original_timeout = self.timeout_seconds
+
+        if max_retries is not None:
+            self.max_retries = max_retries
+        if timeout is not None:
+            self.timeout_seconds = timeout
+
+        try:
+            return await self.execute_with_retry({'command': command})
+        finally:
+            # Restore defaults
+            self.max_retries = original_max_retries
+            self.timeout_seconds = original_timeout

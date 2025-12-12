@@ -51,3 +51,11 @@ class NonRetryableError(GeminiCLIError):
 class MaxRetriesExceeded(GeminiCLIError):
     """Raised when the maximum number of retries is exceeded."""
     pass
+
+class AssessmentError(GeminiCLIError):
+    """Raised when system assessment fails."""
+    pass
+
+class ActionParsingError(GeminiCLIError):
+    """Raised when parsing Gemini action plan fails."""
+    pass

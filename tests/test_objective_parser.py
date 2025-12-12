@@ -49,7 +49,9 @@ tags: ["performance", "nginx"]
     assert spec.title == "nginx Performance Tuning"
     assert spec.primary_goal == "Reduce response time from 850ms to < 500ms"
     assert len(spec.success_criteria) == 2
-    assert spec.success_criteria[0].description == "Response time < 500ms"
+    # assert spec.success_criteria[0].description == "Response time < 500ms" # Property description doesn't exist anymore in the model
+    # We can check str() representation or specific fields
+    assert str(spec.success_criteria[0]) == "Response time < 500ms"
     assert spec.configuration.max_iterations == 15
     assert spec.configuration.log_level == LogLevelEnum.INFO
     assert spec.configuration.success_mode == SuccessModeEnum.ITERATE_ENDLESS
@@ -61,6 +63,12 @@ tags: ["performance", "nginx"]
 
 def test_parse_dependencies_complex(tmp_path):
     content = """# Objective: Complex Deps
+
+## Primary Goal
+Complex dependencies test
+
+## Success Criteria
+- Test criterion == 1
 
 ## Dependencies
 - Phase 1: Database Optimization (depends_on: [])

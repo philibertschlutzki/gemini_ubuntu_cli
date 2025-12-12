@@ -111,16 +111,35 @@ class ExecutionResult(BaseModel):
     error_message: Optional[str] = None
     timeout: bool = False
 
+class ProcessMetric(BaseModel):
+    pid: int
+    name: str
+    cpu_percent: float
+    memory_percent: float
+
+class ServiceStatus(BaseModel):
+    name: str
+    running: bool
+    status: str
+
 class SystemState(BaseModel):
     """Snapshot of system resources"""
     timestamp: datetime = Field(default_factory=datetime.utcnow)
-    cpu_usage: float = 0.0
-    memory_usage: Dict[str, Any] = Field(default_factory=dict)
-    disk_usage: Dict[str, Any] = Field(default_factory=dict)
-    process_list_summary: str = ""
-    uptime: str = ""
-    services: Dict[str, str] = Field(default_factory=dict)
-    network: Dict[str, Any] = Field(default_factory=dict)
+    cpu_percent: float = 0.0
+    cpu_count: int = 0
+    memory_percent: float = 0.0
+    memory_available_mb: float = 0.0
+    memory_used_mb: float = 0.0
+    disk_percent: float = 0.0
+    disk_available_gb: float = 0.0
+    disk_used_gb: float = 0.0
+    network_bytes_sent: int = 0
+    network_bytes_recv: int = 0
+    processes: List[ProcessMetric] = Field(default_factory=list)
+    services: Dict[str, ServiceStatus] = Field(default_factory=dict)
+    custom_metrics: Dict[str, Any] = Field(default_factory=dict)
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
 
 class ExecutionContext(BaseModel):
     """Context for Gemini prompt"""

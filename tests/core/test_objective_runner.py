@@ -1,119 +1,200 @@
 import pytest
 import asyncio
-from unittest.mock import MagicMock, AsyncMock
+from unittest.mock import AsyncMock, patch, MagicMock
+from datetime import datetime
+from pathlib import Path
+
 from src.core.objective_runner import ObjectiveRunner
 from src.shared.models import ObjectiveSpec, ObjectiveConfig, SuccessCriterion
+from src.shared.exceptions import ActionParsingError
 
+# Mock objects
 @pytest.fixture
-def mock_dependencies():
-    return {
-        "gemini_client": AsyncMock(),
-        "context_manager": MagicMock(),
-        "state_assessor": AsyncMock(),
-        "action_executor": AsyncMock(),
-        "criteria_evaluator": AsyncMock(),
-        "reporter": AsyncMock(),
-        "error_logger": MagicMock(),
-        "github_publisher": MagicMock()
-    }
-
-@pytest.fixture
-def objective_spec():
+def mock_objective():
     return ObjectiveSpec(
         title="Test Objective",
-        primary_goal="Test Goal",
-        success_criteria=[SuccessCriterion(name="Test", target_value=1, operator="==", unit="x")],
-        configuration=ObjectiveConfig(max_iterations=5, pause_after_error=False)
+        primary_goal="Do something",
+        success_criteria=[
+            SuccessCriterion(
+                name="Test Criteria",
+                target_value=1,
+                operator="==",
+                measurement_command="echo 1"
+            )
+        ],
+        configuration=ObjectiveConfig(
+            max_iterations=5,
+            command_timeout=10,
+            max_tokens=1000
+        )
     )
 
-@pytest.mark.asyncio
-async def test_full_iteration(mock_dependencies, objective_spec):
-    # Setup runner with mocks
-    runner = ObjectiveRunner(objective_spec, {}, "run-123")
-
-    # Inject mocks
-    runner.gemini_client = mock_dependencies["gemini_client"]
-    runner.state_assessor = mock_dependencies["state_assessor"]
-    runner.context_manager = mock_dependencies["context_manager"]
-    runner.action_executor = mock_dependencies["action_executor"]
-    runner.criteria_evaluator = mock_dependencies["criteria_evaluator"]
-    runner.reporter = mock_dependencies["reporter"]
-    runner.github_publisher = mock_dependencies["github_publisher"]
-
-    # Configure mock returns
-    mock_dependencies["state_assessor"].get_system_state.return_value = MagicMock(model_dump=lambda: {})
-    mock_dependencies["gemini_client"].call_gemini.return_value = "Mock Response"
-    mock_dependencies["gemini_client"].parse_action_plan.return_value = {"actions": [{"command": "echo test"}]}
-
-    # Fix: AsyncMock execution
-    mock_dependencies["action_executor"].execute_command.return_value = MagicMock()
-    mock_dependencies["criteria_evaluator"].check_success.return_value = False # Not yet successful
-
-    result = await runner.execute_iteration(1)
-
-    assert result == IterationResult.CONTINUE
-    mock_dependencies["gemini_client"].call_gemini.assert_called_once()
-
-    # Verify criteria evaluator was called
-    mock_dependencies["criteria_evaluator"].check_success.assert_called()
+@pytest.fixture
+def mock_settings():
+    settings = MagicMock()
+    settings.RUNS_DIRECTORY = "/tmp/runs"
+    settings.BASE_DIR = "/tmp/base"
+    settings.GITHUB_TOKEN = "token"
+    settings.GITHUB_BRANCH = "main"
+    settings.GEMINI_API_KEY = "key"
+    return settings
 
 @pytest.mark.asyncio
-async def test_success_detection(mock_dependencies, objective_spec):
-    runner = ObjectiveRunner(objective_spec, {}, "run-123")
-    runner.gemini_client = mock_dependencies["gemini_client"]
-    runner.state_assessor = mock_dependencies["state_assessor"]
-    runner.context_manager = mock_dependencies["context_manager"]
-    runner.action_executor = mock_dependencies["action_executor"]
-    runner.criteria_evaluator = mock_dependencies["criteria_evaluator"]
-    runner.reporter = mock_dependencies["reporter"]
-    runner.github_publisher = mock_dependencies["github_publisher"]
+async def test_assess_returns_system_state(mock_objective, mock_settings):
+    """Test that assess() collects system metrics"""
+    with patch("src.core.objective_runner.psutil") as mock_psutil:
+        mock_psutil.cpu_percent.return_value = 10.0
+        mock_psutil.cpu_count.return_value = 4
+        mock_psutil.virtual_memory().percent = 50.0
+        mock_psutil.virtual_memory().available = 1024 * 1024 * 100
+        mock_psutil.virtual_memory().used = 1024 * 1024 * 100
+        mock_psutil.disk_usage('/').percent = 30.0
+        mock_psutil.disk_usage('/').free = 1024 * 1024 * 1024 * 10
+        mock_psutil.disk_usage('/').used = 1024 * 1024 * 1024 * 10
+        mock_psutil.net_io_counters().bytes_sent = 1000
+        mock_psutil.net_io_counters().bytes_recv = 2000
+        mock_psutil.process_iter.return_value = []
 
-    mock_dependencies["state_assessor"].get_system_state.return_value = MagicMock(model_dump=lambda: {})
-    mock_dependencies["gemini_client"].call_gemini.return_value = "Plan"
-    mock_dependencies["gemini_client"].parse_action_plan.return_value = {"actions": []}
-    mock_dependencies["criteria_evaluator"].check_success.return_value = True # Success!
+        runner = ObjectiveRunner(mock_objective, mock_settings, "test_run")
+        # Mock _check_service_status since it calls systemctl
+        runner._check_service_status = AsyncMock(return_value={})
 
-    result = await runner.execute_iteration(1)
-    assert result == IterationResult.SUCCESS
+        state = await runner.assess()
 
-@pytest.mark.asyncio
-async def test_termination_on_max_iterations(mock_dependencies, objective_spec):
-    objective_spec.configuration.max_iterations = 1
-    runner = ObjectiveRunner(objective_spec, {}, "run-123")
-    runner.gemini_client = mock_dependencies["gemini_client"]
-    runner.state_assessor = mock_dependencies["state_assessor"]
-    runner.context_manager = mock_dependencies["context_manager"]
-    runner.action_executor = mock_dependencies["action_executor"]
-    runner.criteria_evaluator = mock_dependencies["criteria_evaluator"]
-    runner.reporter = mock_dependencies["reporter"]
-    runner.github_publisher = mock_dependencies["github_publisher"]
-
-    mock_dependencies["state_assessor"].get_system_state.return_value = MagicMock(model_dump=lambda: {})
-    mock_dependencies["gemini_client"].call_gemini.return_value = "Plan"
-    mock_dependencies["gemini_client"].parse_action_plan.return_value = {"actions": []}
-    mock_dependencies["criteria_evaluator"].check_success.return_value = False
-
-    result = await runner.execute_iteration(1)
-    assert result == IterationResult.MAX_ITERATIONS_REACHED
+        assert state.cpu_percent == 10.0
+        assert state.memory_percent == 50.0
+        assert state.disk_percent == 30.0
 
 @pytest.mark.asyncio
-async def test_pause_resume(mock_dependencies, objective_spec):
-    runner = ObjectiveRunner(objective_spec, {}, "run-123")
-    runner.paused = True
+async def test_snapshot_creation_and_comparison(mock_objective, mock_settings, tmp_path):
+    """Test snapshot functionality"""
+    mock_settings.RUNS_DIRECTORY = str(tmp_path)
+    runner = ObjectiveRunner(mock_objective, mock_settings, "test_run")
 
-    # We set a shorter sleep in wait_for_resume to speed up test or mock it
-    # We can patch asyncio.sleep but it's used by wait_for_resume too.
+    # Mock assess to return consistent values
+    with patch.object(runner, 'assess') as mock_assess:
+        mock_state = MagicMock()
+        mock_state.cpu_percent = 10.0
+        mock_state.memory_percent = 20.0
+        mock_state.memory_used_mb = 100.0
+        mock_state.disk_percent = 30.0
+        mock_state.disk_used_gb = 10.0
+        mock_state.network_bytes_sent = 1000
+        mock_state.network_bytes_recv = 1000
+        mock_state.processes = []
+        mock_state.services = {}
+        mock_assess.return_value = mock_state
 
-    async def resume_soon():
-        # Wait a bit then unpause
-        await asyncio.sleep(0.1)
-        runner.paused = False
+        await runner.take_snapshot("before")
 
-    task = asyncio.create_task(runner.wait_for_resume())
-    asyncio.create_task(resume_soon())
+        mock_state.cpu_percent = 20.0 # Changed
+        mock_state.memory_percent = 25.0 # Changed
+        await runner.take_snapshot("after")
 
-    # The runner waits for resume.
-    # The resume_soon task will unpause it.
+        comparison = await runner.compare_snapshots("before", "after")
+        assert comparison["cpu_change"] == 10.0
+        assert comparison["memory_change"] == 5.0
 
-    await asyncio.wait_for(task, timeout=2.0)
-    assert not runner.paused
+@pytest.mark.asyncio
+async def test_build_gemini_context(mock_objective, mock_settings):
+    """Test context building for Gemini"""
+    runner = ObjectiveRunner(mock_objective, mock_settings, "test_run")
+
+    with patch.object(runner, 'assess') as mock_assess, \
+         patch.object(runner.learnings_store, 'get_relevant_patterns') as mock_learnings:
+
+        mock_state = MagicMock()
+        mock_state.cpu_percent = 10.0
+        # Fix: Provide float values for fields used in formatting
+        mock_state.memory_percent = 20.0
+        mock_state.memory_used_mb = 100.0
+        mock_state.disk_percent = 30.0
+        mock_state.disk_used_gb = 10.0
+        mock_state.processes = []
+        mock_state.services = {}
+
+        mock_assess.return_value = mock_state
+        mock_learnings.return_value = {}
+
+        context = await runner.build_gemini_context(1)
+
+        assert "Objective" in context
+        assert "Success Criteria" in context
+        assert "System State" in context
+
+@pytest.mark.asyncio
+async def test_parse_action_plan(mock_objective, mock_settings):
+    """Test parsing Gemini response into action"""
+    runner = ObjectiveRunner(mock_objective, mock_settings, "test_run")
+    runner.action_executor.execute = AsyncMock()
+    runner.action_executor.execute.return_value = MagicMock(exit_code=0, stdout="ok", stderr="", duration_ms=100, retry_attempt=0)
+
+    gemini_response = '''
+    {"next_action": "echo hello", "explanation": "test"}
+    '''
+
+    result = await runner.parse_and_execute_action(gemini_response, 1)
+    assert result['action'] == "echo hello"
+    assert result['success'] is True
+
+@pytest.mark.asyncio
+async def test_parse_action_plan_fail(mock_objective, mock_settings):
+    """Test parsing invalid JSON"""
+    runner = ObjectiveRunner(mock_objective, mock_settings, "test_run")
+
+    gemini_response = "Not JSON"
+
+    with pytest.raises(ActionParsingError):
+        await runner.parse_and_execute_action(gemini_response, 1)
+
+@pytest.mark.asyncio
+async def test_evaluate_success(mock_objective, mock_settings):
+    """Test evaluate_success"""
+    runner = ObjectiveRunner(mock_objective, mock_settings, "test_run")
+    runner.assess = AsyncMock()
+    mock_state = MagicMock()
+    mock_state.cpu_percent = 10.0
+    mock_state.memory_percent = 10.0
+    mock_state.disk_percent = 10.0
+    runner.assess.return_value = mock_state
+
+    runner.gemini_client.call_gemini = AsyncMock(return_value='{"criteria_met": true}')
+
+    success = await runner.evaluate_success(1)
+    assert success is True
+
+@pytest.mark.asyncio
+async def test_run_loop(mock_objective, mock_settings, tmp_path):
+    """Test the main run loop"""
+    mock_settings.RUNS_DIRECTORY = str(tmp_path)
+    runner = ObjectiveRunner(mock_objective, mock_settings, "test_run")
+
+    # Mock all external calls
+    runner.assess = AsyncMock()
+    runner.assess.return_value = MagicMock(
+        cpu_percent=10.0,
+        memory_percent=10.0,
+        disk_percent=10.0,
+        memory_used_mb=100.0,
+        disk_used_gb=10.0,
+        network_bytes_sent=0,
+        network_bytes_recv=0,
+        processes=[],
+        services={}
+    )
+    runner.build_gemini_context = AsyncMock(return_value="context")
+    runner.gemini_client.call_gemini = AsyncMock(return_value='{"next_action": "ls"}')
+    runner.gemini_client.tokens_used = 100 # Mock token usage
+    runner.parse_and_execute_action = AsyncMock(return_value={"action": "ls", "success": True})
+    runner.evaluate_success = AsyncMock(side_effect=[False, True]) # Succeed on second iteration
+    runner.update_status_md = AsyncMock()
+    runner.extract_and_store_learnings = AsyncMock()
+    runner.take_snapshot = AsyncMock()
+    runner.compare_snapshots = AsyncMock(return_value={})
+    runner.github_publisher.initialize_run_structure = MagicMock()
+    runner.github_publisher.auto_push_loop = AsyncMock()
+
+    result = await runner.run()
+
+    assert result['success'] is True
+    assert result['iterations'] == 2
