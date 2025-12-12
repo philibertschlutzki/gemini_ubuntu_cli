@@ -8,10 +8,16 @@ import re
 import logging
 from datetime import datetime
 from typing import List, Dict, Any, Union, Optional
+from pydantic import BaseModel
 from src.ai.gemini_async import GeminiClient
 from src.shared.models import SuccessCriterion, SystemState, ExecutionResult, ObjectiveSpec, PercentageTolerance, AbsoluteTolerance, EvaluationResult
 
 logger = logging.getLogger(__name__)
+
+class CriteriaEvaluation(BaseModel):
+    success: bool
+    met_criteria: List[SuccessCriterion]
+    metrics: Dict[str, Any]
 
 class CriteriaEvaluator:
     """Evaluates if objective success criteria are met."""
@@ -113,10 +119,10 @@ class CriteriaEvaluator:
 
     async def check_success(self,
                           criteria: List[SuccessCriterion],
-                          current_state: Dict[str, Any]) -> bool:
+                          current_state: Dict[str, Any]) -> CriteriaEvaluation:
         """
         Evaluate success criteria with detailed reporting.
-        Returns True if all criteria are met.
+        Returns a CriteriaEvaluation object.
         """
         if self.executor is None:
             # Fallback if not provided, though it should be for shared config
@@ -124,6 +130,8 @@ class CriteriaEvaluator:
             self.executor = ActionExecutor()
 
         all_passed = True
+        met_criteria = []
+        metrics = {}
 
         for criterion in criteria:
             try:
@@ -135,9 +143,11 @@ class CriteriaEvaluator:
                     result = await self.executor.execute_command(criterion.measurement_command)
                     if result.exit_code == 0:
                         measured = self.parse_metric_value(result.stdout, criterion.unit)
+                        metrics[criterion.name] = measured
                     else:
                         logger.warning(f"Measurement command failed for '{criterion.name}': {result.stderr}")
                         all_passed = False
+                        metrics[criterion.name] = "Error"
                         continue
                 else:
                     # Fallback or check system state if implemented
@@ -148,8 +158,13 @@ class CriteriaEvaluator:
                 else:
                     # Gemini Evaluation
                     passed = await self.gemini_evaluate_criteria(criterion, current_state)
+                    # For Gemini, we might not have a specific metric value unless we parse it from reasoning
+                    # For now, mark as "Verified" or similar if passed
+                    metrics[criterion.name] = "Verified" if passed else "Not Met"
 
-                if not passed:
+                if passed:
+                    met_criteria.append(criterion)
+                else:
                     all_passed = False
 
                 logger.info(f"Criterion '{criterion.name}': {measured} vs {criterion.target_value} ({criterion.operator}) -> {'✓' if passed else '✗'}")
@@ -157,8 +172,13 @@ class CriteriaEvaluator:
             except Exception as e:
                 logger.error(f"Failed to evaluate '{criterion.name}': {str(e)}")
                 all_passed = False
+                metrics[criterion.name] = "Error"
 
-        return all_passed
+        return CriteriaEvaluation(
+            success=all_passed,
+            met_criteria=met_criteria,
+            metrics=metrics
+        )
 
     def parse_metric_value(self, output: str, unit: Optional[str] = None) -> float:
         """

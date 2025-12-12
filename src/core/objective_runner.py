@@ -13,6 +13,7 @@ from datetime import datetime
 from typing import Optional, Dict, Any, List
 from enum import Enum
 import logging
+from types import SimpleNamespace
 
 from src.core.context_manager import ContextManager
 from src.execution.action_executor import ActionExecutor
@@ -85,6 +86,9 @@ class ObjectiveRunner:
         self.action_executor = ActionExecutor(timeout_seconds=objective_spec.configuration.command_timeout)
         self.criteria_evaluator = CriteriaEvaluator(self.gemini_client, action_executor=self.action_executor)
         self.reporter = MarkdownReporter(config.get('runs_dir', 'runs'), run_id)
+        # Set objective for reporter
+        self.reporter.set_objective(self.objective)
+
         self.error_logger = ErrorLogger(config.get('runs_dir', 'runs'), run_id)
 
         # GitHub Publisher
@@ -308,9 +312,12 @@ class ObjectiveRunner:
 
             # 4. EXECUTE Commands
             execution_results = []
+            next_steps = ""
+
             if isinstance(action_plan, dict):
                 # Fallback if parse returns dict
                 actions = action_plan.get('actions', [])
+                next_steps = action_plan.get('thoughts', '')
                 # If actions is just strings:
                 if actions and isinstance(actions[0], str):
                     commands = actions
@@ -318,6 +325,7 @@ class ObjectiveRunner:
                     commands = [a.get('command') for a in actions if a.get('command')]
             elif hasattr(action_plan, 'commands'):
                 commands = action_plan.commands
+                next_steps = action_plan.thoughts
             else:
                 commands = []
 
@@ -326,13 +334,34 @@ class ObjectiveRunner:
             if not cmd:
                 continue
 
-            attempts = 0
-            max_retries = 3 # Hardcoded per prompt or from config
+            # 5. EVALUATE Success
+            evaluation = await self.criteria_evaluator.check_success(
+                criteria=self.objective.success_criteria,
+                current_state=state_dict
+            )
 
-            while attempts < max_retries:
-                attempts += 1
-                result = await self.action_executor.execute_command(cmd)
-                result.retry_attempt = attempts
+            # 6. LOG Status
+            # Prepare execution result object for reporter
+            executed_actions_dicts = []
+            for er in execution_results:
+                executed_actions_dicts.append({
+                    "command": er.command,
+                    "exit_code": er.exit_code,
+                    "output": er.stdout if er.stdout else er.stderr,
+                    "duration_ms": er.duration_ms
+                })
+
+            # Simple namespace to act as an object
+            execution_result_obj = SimpleNamespace(
+                executed_actions=executed_actions_dicts,
+                gemini_next_steps=next_steps
+            )
+
+            await self.reporter.update_status(
+                iteration=iteration_num,
+                execution_result=execution_result_obj,
+                evaluation=evaluation
+            )
 
                 if result.exit_code == 0:
                     results.append(result)
@@ -352,9 +381,16 @@ class ObjectiveRunner:
     async def _auto_push_to_github(self):
         """Push status.md, error.log, dashboard.md alle 10 Minuten zu GitHub"""
 
-        while True:
-            try:
-                await asyncio.sleep(600)  # 10 Minuten
+            # Update applied learnings in reporter if needed
+            # We can get last applied learnings from the prompt or learnings store if we tracked what we used
+            # For now, we don't have explicit "what was applied" tracking from Gemini response,
+            # but we can list recently successful patterns from the store.
+            if hasattr(self.reporter, 'applied_learnings'):
+                # Ideally this comes from what Gemini SAID it applied, or we just show top learnings available
+                self.reporter.applied_learnings = self.learnings_store.load_learnings().get('patterns', [])[:3]
+
+            if evaluation.success:
+                return IterationResult.SUCCESS
 
                 # Update files to push - delegating to GitHubPublisher which knows paths
                 await self.github_publisher.push_updates(self.objective.id or self.run_id)
