@@ -1,50 +1,143 @@
+from enum import Enum
 from datetime import datetime
-from pathlib import Path
+import json
 import os
-import aiofiles
-from typing import Dict, Any
+import logging
+from typing import Optional, Dict, Any
+
+logger = logging.getLogger(__name__)
+
+class ErrorLevel(Enum):
+    WARNING = "WARNING"
+    ERROR = "ERROR"
+    CRITICAL = "CRITICAL"
 
 class ErrorLogger:
-    """Logs detailed errors for a specific run."""
+    def __init__(self, log_file: str):
+        self.log_file = log_file
+        os.makedirs(os.path.dirname(log_file), exist_ok=True)
 
-    def __init__(self, runs_dir: str, run_id: str):
-        self.runs_dir = runs_dir
-        self.run_id = run_id
-        self.log_file = os.path.join(runs_dir, run_id, "error.log")
+        if not os.path.exists(log_file):
+            with open(log_file, 'w') as f:
+                f.write(f"[{self._timestamp()}] INFO - Error log initialized\n")
 
-        # Ensure dir exists
-        os.makedirs(os.path.dirname(self.log_file), exist_ok=True)
+    def _timestamp(self) -> str:
+        """Return formatted timestamp"""
+        return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    async def log_error(self, message: str, detail: str = ""):
-        timestamp = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
-        entry = f"[{timestamp}] ERROR - {message}\n"
-        if detail:
-            # Indent detail
-            indented = "\n".join(f"  {line}" for line in detail.splitlines())
-            entry += f"{indented}\n"
+    def log_command_error(self,
+                         command: str,
+                         exit_code: int,
+                         stderr: str,
+                         stdout: str,
+                         duration_ms: int,
+                         iteration: int,
+                         retry_attempt: int,
+                         max_retries: int):
+        """Log command execution error"""
 
-        entry += "\n"
+        level = ErrorLevel.ERROR if retry_attempt < max_retries else ErrorLevel.CRITICAL
 
-        async with aiofiles.open(self.log_file, "a", encoding="utf-8") as f:
-            await f.write(entry)
+        entry = f"""[{self._timestamp()}] {level.value} - Command Failed at Iteration {iteration}
+  Command: {command}
+  Exit Code: {exit_code}
+  Stderr: {stderr[:200]}
+  Retry Attempt: {retry_attempt}/{max_retries}
 
-    async def log_iteration_error(self, iteration: int, error: str, error_type: str):
-        await self.log_error(f"Iteration {iteration} Failed ({error_type})", error)
+"""
 
-    async def log_critical_error(self, error: str, error_type: str, traceback: str):
-        await self.log_error(f"CRITICAL - {error_type}: {error}", traceback)
+        self._write_log(entry)
+        logger.warning(f"Logged command error: {command[:50]}...")
 
-    async def log_action_error(self, action: Dict[str, Any], error: str):
-        cmd = action.get("command", "unknown")
-        await self.log_error(f"Action Failed: {cmd}", error)
+    def log_max_retries_exceeded(self,
+                                 command: str,
+                                 iteration: int,
+                                 attempts: int,
+                                 last_error: str,
+                                 gemini_recommendation: Optional[str] = None):
+        """Log when max retries exceeded"""
 
-    async def log_command_error(self, command: str, exit_code: int, stderr: str, stdout: str, duration: float, retry_count: int):
-         detail = (
-             f"Command: {command}\n"
-             f"Exit Code: {exit_code}\n"
-             f"Duration: {duration}ms\n"
-             f"Retry: {retry_count}\n"
-             f"Stdout: {stdout}\n"
-             f"Stderr: {stderr}"
-         )
-         await self.log_error(f"Command Execution Failed", detail)
+        entry = f"""[{self._timestamp()}] CRITICAL - Max Retries Exceeded at Iteration {iteration}
+  Command: {command}
+  Total Attempts: {attempts}
+  Last Error: {last_error[:200]}
+"""
+
+        if gemini_recommendation:
+            entry += f"  Recommendation: {gemini_recommendation}\n"
+
+        entry += f"  Action: Logged and continuing\n\n"
+
+        self._write_log(entry)
+        logger.error(f"Max retries exceeded for: {command[:50]}...")
+
+    def log_criteria_evaluation_failed(self,
+                                      criterion: str,
+                                      expected: str,
+                                      actual: str,
+                                      tolerance: str,
+                                      iteration: int):
+        """Log when success criterion not met"""
+
+        entry = f"""[{self._timestamp()}] WARNING - Criterion Not Met at Iteration {iteration}
+  Criterion: {criterion}
+  Expected: {expected}
+  Actual: {actual}
+  Tolerance: {tolerance}
+
+"""
+
+        self._write_log(entry)
+        logger.warning(f"Criterion failed: {criterion}")
+
+    def log_unexpected_output(self,
+                              command: str,
+                              expected_pattern: str,
+                              actual_output: str,
+                              iteration: int):
+        """Log when command output does not match expectation"""
+
+        entry = f"""[{self._timestamp()}] WARNING - Unexpected Output at Iteration {iteration}
+  Command: {command}
+  Expected Pattern: {expected_pattern}
+  Actual Output (snippet): {actual_output[:200]}
+
+"""
+        self._write_log(entry)
+        logger.warning(f"Unexpected output for: {command[:50]}...")
+
+    def _write_log(self, entry: str):
+        """Write entry to log file"""
+        with open(self.log_file, 'a') as f:
+            f.write(entry)
+
+    def get_error_summary(self) -> Dict[str, Any]:
+        """Get error statistics"""
+
+        error_count = 0
+        critical_count = 0
+        warning_count = 0
+
+        if not os.path.exists(self.log_file):
+             return {
+                'warnings': 0,
+                'errors': 0,
+                'critical': 0,
+                'total': 0
+            }
+
+        with open(self.log_file, 'r') as f:
+            for line in f:
+                if 'CRITICAL' in line:
+                    critical_count += 1
+                elif 'ERROR' in line:
+                    error_count += 1
+                elif 'WARNING' in line:
+                    warning_count += 1
+
+        return {
+            'warnings': warning_count,
+            'errors': error_count,
+            'critical': critical_count,
+            'total': warning_count + error_count + critical_count
+        }
