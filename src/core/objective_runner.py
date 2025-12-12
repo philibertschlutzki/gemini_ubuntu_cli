@@ -22,9 +22,12 @@ from src.reporting.markdown_reporter import MarkdownReporter
 from src.reporting.error_logger import ErrorLogger
 from src.reporting.github_publisher import GitHubPublisher
 from src.ai.gemini_async import GeminiClient
+from src.ai.token_manager import TokenManager
+from src.ai.cost_tracker import CostTracker
 from src.learning.learnings_store import LearningsStore
 from src.learning.pattern_extractor import PatternExtractor
-from src.shared.models import ExecutionStatus, ObjectiveSpec, ExecutionStateEnum, ExecutionResult, ActionPlan, EvaluationResult
+from src.shared.models import ExecutionStatus, ObjectiveSpec, ExecutionStateEnum, ExecutionResult, ActionPlan
+from src.shared.exceptions import TokenLimitExceededException, CostLimitExceededException
 from src.shared.logger import setup_logging
 try:
     from src.shared.config import settings
@@ -74,6 +77,8 @@ class ObjectiveRunner:
             api_key = settings.GEMINI_API_KEY
 
         self.gemini_client = GeminiClient(api_key=api_key)
+        self.token_manager = TokenManager(max_tokens_per_objective=objective_spec.configuration.max_tokens)
+        self.cost_tracker = CostTracker()
         self.context_manager = ContextManager()
         self.learnings_store = LearningsStore()
         self.state_assessor = StateAssessor()
@@ -255,11 +260,66 @@ class ObjectiveRunner:
         results = []
         actions = action_plan.get('actions', [])
 
-        # If actions is just a list of strings (legacy/fallback)
-        if actions and isinstance(actions[0], str):
-             commands = [{"command": a} for a in actions]
-        else:
-             commands = actions
+        try:
+            # 1. ASSESS System State
+            state = await self.state_assessor.get_system_state()
+            state_dict = state.model_dump()
+
+            # 2. BUILD Gemini Context
+            # Load learnings
+            learnings_raw = self.learnings_store.load_learnings()
+            # To support formatted learnings in prompt, we pass them as part of learnings dict
+            # or rely on ContextManager to fetch them? ContextManager is pure usually.
+            # I will pass formatted patterns in learnings dict under a special key
+            learnings_raw['formatted_patterns'] = self.learnings_store.get_formatted_patterns()
+
+            prompt = self.context_manager.build_prompt(
+                objective=self.objective,
+                current_state=state_dict,
+                iteration=iteration_num,
+                history=self.execution_history[-5:],
+                learnings=learnings_raw
+            )
+
+            # 3. CALL Gemini API
+            # Token Counting
+            input_token_count = self.token_manager.count_input_tokens(prompt)
+
+            response = await self.gemini_client.call_gemini(prompt)
+
+            output_token_count = self.token_manager.count_output_tokens(response)
+
+            # Cost Calculation
+            cost = self.cost_tracker.calculate_cost(input_token_count, output_token_count)
+            logger.info(f"API Call cost: ${cost:.4f}, Total: ${self.cost_tracker.total_cost:.2f}")
+
+            # Check Limits
+            if not self.token_manager.check_limit():
+                raise TokenLimitExceededException(
+                    f"Token limit exceeded: {self.token_manager.tokens_used}/{self.token_manager.max_tokens_per_objective}"
+                )
+
+            if not self.cost_tracker.check_limit():
+                raise CostLimitExceededException(
+                    f"Cost limit exceeded: ${self.cost_tracker.total_cost:.2f}/${self.cost_tracker.cost_limit_usd:.2f}"
+                )
+
+            action_plan = self.gemini_client.parse_action_plan(response)
+
+            # 4. EXECUTE Commands
+            execution_results = []
+            if isinstance(action_plan, dict):
+                # Fallback if parse returns dict
+                actions = action_plan.get('actions', [])
+                # If actions is just strings:
+                if actions and isinstance(actions[0], str):
+                    commands = actions
+                else:
+                    commands = [a.get('command') for a in actions if a.get('command')]
+            elif hasattr(action_plan, 'commands'):
+                commands = action_plan.commands
+            else:
+                commands = []
 
         for action in commands:
             cmd = action.get('command')
