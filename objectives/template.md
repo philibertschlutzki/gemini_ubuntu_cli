@@ -1,11 +1,11 @@
-# Objective: [Title]
+# Objective: [Objective Title]
 
 ## Primary Goal
-[Describe the main goal clearly]
+[Describe the primary goal in one clear sentence]
 
 ## Success Criteria
-- [Criterion 1] (measured via: [command])
-- [Criterion 2]
+- Criterion 1 (measured via: [command])
+- Criterion 2 (measured via: [command])
 
 ## Configuration
 max_iterations: 15
@@ -14,6 +14,7 @@ tolerance: "5%"
 command_timeout: 300
 log_level: "INFO"
 verbose: true
+success_mode: "iterate_endless" # or "partial"
 
 ## Execution Strategy
 Phase 1: Analysis
@@ -23,17 +24,8 @@ Phase 2: Execution
 - Apply changes
 
 ## Dependencies
-- depends_on: []
+- depends_on: [] # List of objective IDs
 
 ## Pause & Resume
 pause_on_iteration: false
 pause_after_error: true
-
-## Success Mode
-success_mode: "iterate_endless"  # or "partial"
-
-## Multiple Solutions
-evaluate_alternatives: true
-
-## Tags
-tags: ["example", "template"]

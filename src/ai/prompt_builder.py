@@ -1,16 +1,17 @@
 """
-Context Manager Module.
-Builds the prompt context for Gemini.
+Prompt Builder Module.
+Constructs the context and prompt for Gemini, integrating state, history, and learnings.
 """
 
-from src.shared.models import ObjectiveSpec, SystemState, SuccessCriterion, ExecutionResult
-from typing import Dict, List, Any, Union, Optional
+from typing import Dict, List, Any, Optional
 import json
+from src.shared.models import ObjectiveSpec, SystemState
 
-class ContextManager:
-    """Manages the context window and prompt building."""
+class PromptBuilder:
+    """Constructs prompts for the AI model."""
 
     def format_top_5_patterns(self, learnings: Dict[str, Any]) -> str:
+        """Formats the top 5 successful patterns."""
         if not learnings or not learnings.get('successful_patterns'):
             return "None available yet."
 
@@ -21,6 +22,7 @@ class ContextManager:
         return result
 
     def format_top_3_failures(self, learnings: Dict[str, Any]) -> str:
+        """Formats the top 3 failed approaches."""
         if not learnings or not learnings.get('failed_approaches'):
             return "None available yet."
 
@@ -31,7 +33,7 @@ class ContextManager:
         return result
 
     def format_history(self, history: List[Dict[str, Any]], limit: int = 5) -> str:
-        """Format recent execution history."""
+        """Formats recent execution history."""
         if not history:
             return "No previous actions."
 
@@ -52,7 +54,7 @@ class ContextManager:
                            state: SystemState,
                            learnings: Dict[str, Any],
                            history: Optional[List[Dict[str, Any]]] = None) -> str:
-        """Build complete prompt for Gemini"""
+        """Builds complete prompt for Gemini."""
 
         # Format system state
         if hasattr(state, 'model_dump_json'):
@@ -62,9 +64,6 @@ class ContextManager:
         else:
              # Fallback if state is a dict or other object
              state_json = json.dumps(state, indent=2, default=str)
-
-        # Truncate state if too large?
-        # For now, we trust gemini-2.5-flash context window (1M tokens) is enough.
 
         context = f"""
     Objective: {objective.primary_goal}
@@ -100,34 +99,3 @@ class ContextManager:
     """
 
         return context
-
-    # Alias for backward compatibility if other modules call build_prompt
-    def build_prompt(self, objective: ObjectiveSpec, current_state: Dict[str, Any],
-                    iteration: int, history: List[ExecutionResult], learnings: Dict[str, Any] = None) -> str:
-        # Map parameters to new method where possible
-        # history here is list of ExecutionResult objects, but build_full_context expects list of dicts (from self.execution_history in runner)
-
-        history_dicts = []
-        if history:
-            for h in history:
-                if isinstance(h, dict):
-                    history_dicts.append(h)
-                elif hasattr(h, 'dict'):
-                    history_dicts.append(h.dict())
-                else:
-                    # Fallback mapping
-                    history_dicts.append({
-                        'iteration': getattr(h, 'retry_attempt', 0), # Not exact but placeholder
-                        'action': getattr(h, 'command', ''),
-                        'success': getattr(h, 'exit_code', -1) == 0,
-                        'stdout': getattr(h, 'stdout', ''),
-                        'stderr': getattr(h, 'stderr', '')
-                    })
-
-        return self.build_full_context(
-            objective=objective,
-            iteration=iteration,
-            state=current_state,
-            learnings=learnings or {},
-            history=history_dicts
-        )
