@@ -8,24 +8,25 @@ class PatternExtractor:
     def extract_patterns(objective: ObjectiveSpec, history: List[ExecutionResult]) -> List[LearningEntry]:
         """
         Analyzes the execution history to identify successful command patterns.
-        This is a heuristic-based extraction. In a more advanced version,
-        LLM could be used to summarize the pattern.
         """
         patterns = []
 
         # Simple heuristic: If a command had exit_code 0, it's a potential success pattern
-        # especially if it was part of a successful objective completion.
-
         for result in history:
             if result.exit_code == 0:
-                # We can refine this to look for sequences or specific contexts
+                # We use the command as the 'pattern' for now.
+                # In a real scenario, we might want to abstract this (e.g. "Install package").
+                # But for exact reproducibility, the command is best.
                 entry = LearningEntry(
                     pattern_type="command_success",
                     context=f"Objective: {objective.title}",
                     successful_action=result.command,
                     outcome="Success (Exit Code 0)",
-                    confidence=0.8 # Placeholder confidence
+                    confidence=0.8
                 )
+                # We can also add a 'pattern' field if we want a human readable description,
+                # but LearningEntry model might not have it.
+                # We return LearningEntry objects.
                 patterns.append(entry)
 
         return patterns
@@ -38,7 +39,7 @@ class PatternExtractor:
                 entry = LearningEntry(
                     pattern_type="command_failure",
                     context=f"Objective: {objective.title}",
-                    successful_action=result.command, # paradoxical naming in model, maybe should be 'action'
+                    successful_action=result.command,
                     outcome=f"Failed (Exit Code {result.exit_code})",
                     confidence=0.9
                 )
