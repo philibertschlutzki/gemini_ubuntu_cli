@@ -1,7 +1,7 @@
 import pytest
 import asyncio
 from unittest.mock import MagicMock, AsyncMock
-from src.core.objective_runner import ObjectiveRunner, IterationResult
+from src.core.objective_runner import ObjectiveRunner
 from src.shared.models import ObjectiveSpec, ObjectiveConfig, SuccessCriterion
 
 @pytest.fixture
