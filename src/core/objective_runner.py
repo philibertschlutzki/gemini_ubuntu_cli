@@ -86,7 +86,9 @@ class ObjectiveRunner:
         self.github_publisher = GitHubPublisher(
             repo_path=config.get('repo_path', '.'),
             github_token=config.get('GITHUB_TOKEN', os.environ.get('GITHUB_TOKEN', '')),
-            branch=config.get('github_branch', 'main')
+            branch=config.get('github_branch', 'main'),
+            run_id=self.run_id,
+            objective_name=self.objective.title
         )
 
         # Status tracking
@@ -108,6 +110,9 @@ class ObjectiveRunner:
         logger.info(f"Starting objective: {self.objective.title}")
 
         try:
+            # Initialize structure
+            self.github_publisher.initialize_run_structure()
+
             # Start GitHub auto-push loop
             push_task = asyncio.create_task(self.github_publisher.auto_push_loop())
 

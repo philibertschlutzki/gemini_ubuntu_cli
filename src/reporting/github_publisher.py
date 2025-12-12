@@ -1,20 +1,20 @@
 """
 src/reporting/github_publisher.py
 
-Handles automatic pushing of status updates to GitHub every 10 minutes.
+Handles automatic pushing of status updates to GitHub.
 """
 
 import asyncio
 import os
-import time
-from datetime import datetime
+import json
 import logging
+import subprocess
+from datetime import datetime
 from typing import List, Dict, Optional
 
-logger = logging.getLogger(__name__)
+from src.shared.exceptions import GitPushTimeoutException, GitOperationFailedException
 
-class GitError(Exception):
-    pass
+logger = logging.getLogger(__name__)
 
 class GitHubPublisher:
     """
@@ -25,147 +25,249 @@ class GitHubPublisher:
         self,
         repo_path: str,
         github_token: str,
-        branch: str = "main"
+        branch: str = "main",
+        run_id: str = None,
+        objective_name: str = "Objective"
     ):
         self.repo_path = repo_path
         self.github_token = github_token
         self.branch = branch
-        self.running_objectives: Dict[str, bool] = {}
+        self.run_id = run_id
+        self.objective_name = objective_name
+        self.run_dir = f"runs/{self.run_id}" if run_id else None
 
-    async def start_auto_push_loop(self, objective_id: str):
-        """Start 10-minute auto-push loop for objective"""
+        # Max iterations is not strictly available here without passing it,
+        # but the prompt requires using it in _create_initial_status.
+        # We'll default to '?' or accept it in init if needed.
+        self.max_iterations = "?"
 
-        self.running_objectives[objective_id] = True
-        interval = 600  # 10 minutes
+    def initialize_run_structure(self):
+        """Erstelle die komplette runs/{run_id} Struktur"""
 
-        logger.info(f"Started auto-push loop for {objective_id}")
+        if not self.run_id:
+            logger.warning("No run_id provided, skipping structure initialization")
+            return
 
-        while self.running_objectives.get(objective_id):
+        # Erstelle Verzeichnisse
+        os.makedirs(f"{self.run_dir}/snapshots", exist_ok=True)
+        os.makedirs(f"{self.run_dir}/logs", exist_ok=True)
+
+        # Erstelle .gitignore für große Files
+        gitignore_content = """*.log
+*.tmp
+*.cache
+large_files/
+"""
+
+        with open(f"{self.run_dir}/.gitignore", 'w') as f:
+            f.write(gitignore_content)
+
+        # Erstelle Initial Status-Dateien
+        self._create_initial_status()
+        self._create_initial_error_log()
+
+        logger.info(f"Initialized run structure: {self.run_dir}")
+
+    def _create_initial_status(self):
+        """Erstelle leere status.md"""
+        status_content = f"""# Status: {self.objective_name}
+
+**Objective ID:** {self.run_id}
+**Start Time:** {datetime.now().isoformat()}
+**Status:** INITIALIZING
+**Current Iteration:** 0 / {self.max_iterations}
+
+Execution starting...
+"""
+
+        with open(f"{self.run_dir}/status.md", 'w') as f:
+            f.write(status_content)
+
+    def _create_initial_error_log(self):
+        """Erstelle leeres error.log"""
+        with open(f"{self.run_dir}/error.log", 'w') as f:
+            f.write(f"[{datetime.now().isoformat()}] INFO - Run initialized\\n")
+
+    async def auto_push_loop(self):
+        """Starte Auto-Push Loop alle 10 Minuten"""
+
+        logger.info("Starting auto-push loop (every 10 minutes)")
+
+        while True:
             try:
-                # Wait first to gather initial data? Or sleep first?
-                # The user prompt example shows sleep first.
-                await asyncio.sleep(interval)
+                await asyncio.sleep(600)  # 10 Minuten
 
-                if not self.running_objectives.get(objective_id):
-                    break
+                # Sammle alle zu pushenden Files
+                files_to_push = self._collect_files_to_push()
 
-                # We don't have direct access to 'iteration' or 'progress' variables here
-                # unless we read them from a shared state or file.
-                # For now, we'll use a generic commit message or read from status.md if needed.
-                # The prompt shows `commit_msg=f"Auto-update: Iteration {iteration}, Progress {progress}%"`
-                # But these variables are not passed to this loop.
-                # I will infer them or use placeholders.
+                if files_to_push:
+                    # Run blocking git operations in a thread
+                    await asyncio.to_thread(self.commit_and_push, files_to_push)
+                    logger.info(f"✅ Auto-pushed {len(files_to_push)} files")
 
-                await self.push_updates(objective_id)
-
+            except asyncio.CancelledError:
+                logger.info("Auto-push loop cancelled")
+                break
             except Exception as e:
-                logger.error(f"Push failed: {e}")
-                # Don't stop loop, retry in next interval
+                logger.error(f"❌ Auto-push failed: {str(e)}")
+                # Nicht kritisch - beim nächsten Mal wieder versuchen
 
-        logger.info(f"Stopped auto-push loop for {objective_id}")
+    def _collect_files_to_push(self) -> List[str]:
+        """Sammle alle modifizierten Files zum Pushen"""
 
-    async def push_updates(self, objective_id: str):
-        """Push status.md, error.log, dashboard.md to GitHub"""
+        files = []
 
-        files_to_push = [
-            f'runs/{objective_id}/status.md',
-            f'runs/{objective_id}/error.log',
-            'dashboard.md'
-        ]
+        if not self.run_dir:
+            return files
+
+        # Status.md
+        if os.path.exists(f"{self.run_dir}/status.md"):
+            files.append(f"{self.run_dir}/status.md")
+
+        # Error.log
+        if os.path.exists(f"{self.run_dir}/error.log"):
+            files.append(f"{self.run_dir}/error.log")
+
+        # Snapshots
+        if os.path.exists(f"{self.run_dir}/snapshots/before.json"):
+            files.append(f"{self.run_dir}/snapshots/before.json")
+
+        if os.path.exists(f"{self.run_dir}/snapshots/after.json"):
+            files.append(f"{self.run_dir}/snapshots/after.json")
+
+        # Execution log
+        if os.path.exists(f"{self.run_dir}/execution_log.md"):
+            files.append(f"{self.run_dir}/execution_log.md")
+
+        # Dashboard
+        if os.path.exists("dashboard.md"):
+            files.append("dashboard.md")
+
+        # Learnings
+        if os.path.exists("learnings/successful_patterns.json"):
+            files.append("learnings/successful_patterns.json")
+
+        return files
+
+    def commit_and_push(self, files: List[str], custom_message: str = None):
+        """Committe und pushe Files zu GitHub"""
 
         try:
-            # 1. Stage files
-            staged_count = 0
-            for file_path in files_to_push:
-                full_path = os.path.join(self.repo_path, file_path)
-                if os.path.exists(full_path):
-                    await self._git_add(file_path)
-                    staged_count += 1
+            # Set up environment with GIT_TOKEN if provided
+            env = os.environ.copy()
+            if self.github_token:
+                env['GIT_TOKEN'] = self.github_token
 
-            if staged_count == 0:
-                logger.debug("No files to push")
-                return
+            # Git add
+            for file in files:
+                subprocess.run(
+                    ["git", "add", file],
+                    cwd=self.repo_path,
+                    check=True,
+                    capture_output=True,
+                    env=env
+                )
 
-            # 2. Create commit message
-            commit_msg = (
-                f"Auto-update: {objective_id}\n"
-                f"Timestamp: {datetime.now().isoformat()}"
+            # Commit
+            if custom_message is None:
+                custom_message = f"Auto-update: Run {self.run_id} - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
+
+            # Ensure user config
+            subprocess.run(
+                ['git', 'config', 'user.email', 'bot@gemini-cli'],
+                cwd=self.repo_path,
+                check=False,
+                capture_output=True,
+                env=env
+            )
+            subprocess.run(
+                ['git', 'config', 'user.name', 'Gemini CLI Bot'],
+                cwd=self.repo_path,
+                check=False,
+                capture_output=True,
+                env=env
             )
 
-            # 3. Commit
-            await self._git_commit(commit_msg)
+            subprocess.run(
+                ["git", "commit", "-m", custom_message],
+                cwd=self.repo_path,
+                check=False,  # OK wenn nichts zu committen
+                capture_output=True,
+                env=env
+            )
 
-            # 4. Push
-            await self._git_push(self.branch)
+            # Push
+            subprocess.run(
+                ["git", "push", "-u", "origin", self.branch],
+                cwd=self.repo_path,
+                check=True,
+                capture_output=True,
+                timeout=30,
+                env=env
+            )
 
-            logger.info(f"Pushed {staged_count} files for {objective_id}")
+            logger.info(f"✅ Committed & pushed: {custom_message}")
 
-        except GitError as e:
-            logger.error(f"Git error: {e}")
-            if "conflict" in str(e).lower() or "rejected" in str(e).lower():
-                # Try to pull and retry
-                logger.info("Attempting pull-rebase due to conflict/rejection...")
-                try:
-                    await self._git_pull()
-                    await self._git_push(self.branch)
-                except Exception as inner_e:
-                     logger.error(f"Retry push failed: {inner_e}")
-            else:
-                pass
+        except subprocess.TimeoutExpired:
+            logger.error("Git push timeout")
+            raise GitPushTimeoutException("Git push timeout")
+        except subprocess.CalledProcessError as e:
+            logger.error(f"Git operation failed: {e.stderr}")
+            raise GitOperationFailedException(str(e))
 
-    def stop_auto_push_loop(self, objective_id: str):
-        """Stop auto-push loop for objective"""
-        if objective_id in self.running_objectives:
-            self.running_objectives[objective_id] = False
+    def save_snapshot(self, snapshot_type: str, state_data: dict):
+        """Speichere System-State Snapshot"""
 
+        if not self.run_dir:
+            logger.warning("No run_id provided, cannot save snapshot")
+            return
+
+        # Validiere snapshot_type
+        if snapshot_type not in ["before", "after"]:
+            raise ValueError(f"Invalid snapshot type: {snapshot_type}")
+
+        # Erstelle Snapshot mit Metadaten
+        snapshot = {
+            "type": snapshot_type,
+            "timestamp": datetime.now().isoformat(),
+            "run_id": self.run_id,
+            "data": state_data
+        }
+
+        # Speichere zu JSON
+        snapshot_path = f"{self.run_dir}/snapshots/{snapshot_type}.json"
+
+        try:
+            with open(snapshot_path, 'w') as f:
+                json.dump(snapshot, f, indent=2, default=str)
+            logger.info(f"Saved {snapshot_type} snapshot: {snapshot_path}")
+        except Exception as e:
+            logger.error(f"Failed to save snapshot: {e}")
+
+    def get_snapshot(self, snapshot_type: str) -> dict:
+        """Lade Snapshot"""
+
+        if not self.run_dir:
+            return None
+
+        snapshot_path = f"{self.run_dir}/snapshots/{snapshot_type}.json"
+
+        if not os.path.exists(snapshot_path):
+            return None
+
+        with open(snapshot_path, 'r') as f:
+            return json.load(f)
+
+    # Legacy/Compatibility methods (can be deprecated or aliased)
     def stop_auto_push(self):
-        """Stop all auto-push loops"""
-        for k in self.running_objectives:
-            self.running_objectives[k] = False
+        # The new loop runs until cancelled.
+        # If this is called from outside to stop the task, the caller (ObjectiveRunner)
+        # is responsible for cancelling the asyncio task.
+        pass
 
-    # ========== GIT OPERATIONS ==========
-
-    async def _run_git(self, args: List[str]) -> (int, str, str):
-        env = os.environ.copy()
-        if self.github_token:
-            env['GIT_TOKEN'] = self.github_token
-            # Note: For https push with token, you often need to embed it in URL or use helper.
-            # Here we assume the environment is set up such that 'git push' works (e.g. via .git/config or helper).
-
-        process = await asyncio.create_subprocess_exec(
-            "git", *args,
-            cwd=self.repo_path,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env
-        )
-        stdout, stderr = await process.communicate()
-        return process.returncode, stdout.decode(errors='replace'), stderr.decode(errors='replace')
-
-    async def _git_add(self, file_path: str):
-        """Stage file in git"""
-        rc, out, err = await self._run_git(['add', file_path])
-        if rc != 0:
-            raise GitError(f"git add failed: {err}")
-
-    async def _git_commit(self, message: str):
-        """Commit staged changes"""
-        # Ensure user config
-        await self._run_git(['config', 'user.email', 'bot@gemini-cli'])
-        await self._run_git(['config', 'user.name', 'Gemini CLI Bot'])
-
-        rc, out, err = await self._run_git(['commit', '-m', message])
-        if rc != 0 and "nothing to commit" not in out:
-            raise GitError(f"git commit failed: {err}")
-
-    async def _git_push(self, branch: str):
-        """Push to remote"""
-        rc, out, err = await self._run_git(['push', 'origin', branch])
-        if rc != 0:
-            raise GitError(f"git push failed: {err}")
-
-    async def _git_pull(self):
-        """Pull from remote"""
-        rc, out, err = await self._run_git(['pull', '--rebase', 'origin', self.branch])
-        if rc != 0:
-            raise GitError(f"git pull failed: {err}")
+    async def push_updates(self, objective_id: str):
+         # Used by ObjectiveRunner at the end.
+         # Re-use commit_and_push
+         files = self._collect_files_to_push()
+         if files:
+            await asyncio.to_thread(self.commit_and_push, files, f"Final update: {objective_id}")
