@@ -12,6 +12,7 @@ from enum import Enum
 from datetime import datetime
 from typing import Tuple, Optional, List, Dict, Union
 from src.shared.models import ExecutionResult
+from src.execution.retry_handler import RetryHandler, RetryableError, NonRetryableError, MaxRetriesExceeded
 # Assuming ErrorLogger is imported or passed in some way.
 # Since we are modifying ActionExecutor to use ErrorLogger, we should type hint it
 # but to avoid circular import if reporting imports execution, we can use TYPE_CHECKING
@@ -147,7 +148,7 @@ class ActionExecutor:
             )
 
     async def execute_with_retry(self, action: Union[Dict[str, str], str]) -> ExecutionResult:
-        """Execute action mit vollständiger Error-Logging"""
+        """Execute action mit vollständiger Error-Logging und RetryHandler"""
 
         # Normalize action to dict if it is a string
         if isinstance(action, str):
@@ -157,121 +158,84 @@ class ActionExecutor:
 
         command = action_dict.get('command', '')
 
-        for attempt in range(1, self.max_retries + 1):
-            try:
-                logger.info(f"Executing: {command} (Attempt {attempt}/{self.max_retries})")
+        # Define a single attempt function to be passed to RetryHandler
+        async def _attempt_execution() -> ExecutionResult:
+            logger.info(f"Executing: {command}")
+            result = await self.execute_command(command)
 
-                result = await self.execute_command(command)
+            # 1. Check for unexpected output
+            expected_output = action_dict.get('expected_output')
+            if expected_output and result.exit_code == 0:
+                if not self._matches_expected_output(result.stdout, expected_output):
 
-                # Check für unexpected output if defined
-                expected_output = action_dict.get('expected_output')
-                if expected_output and result.exit_code == 0:
-                    if not self._matches_expected_output(result.stdout, expected_output):
-
-                        # Log unexpected output
-                        if self.error_logger:
-                            self.error_logger.log_unexpected_output(
-                                command=command,
-                                expected_pattern=expected_output,
-                                actual_output=result.stdout,
-                                iteration=self.current_iteration
-                            )
-
-                        if attempt < self.max_retries:
-                            logger.warning(f"Retrying due to unexpected output")
-                            # Backoff
-                            wait_time = 2 ** attempt
-                            await asyncio.sleep(wait_time)
-                            continue
-                        else:
-                            # Max retries exceeded due to output mismatch
-                            pass
-
-                # If command failed
-                if result.exit_code != 0:
-                    # Log error
                     if self.error_logger:
-                        self.error_logger.log_command_error(
+                        self.error_logger.log_unexpected_output(
                             command=command,
-                            exit_code=result.exit_code,
-                            stderr=result.stderr,
-                            stdout=result.stdout,
-                            duration_ms=int(result.duration_ms),
-                            iteration=self.current_iteration,
-                            retry_attempt=attempt,
-                            max_retries=self.max_retries
+                            expected_pattern=expected_output,
+                            actual_output=result.stdout,
+                            iteration=self.current_iteration
                         )
 
-                    if attempt >= self.max_retries:
-                        # Max retries exceeded
-                        if self.error_logger:
-                            self.error_logger.log_max_retries_exceeded(
-                                command=command,
-                                iteration=self.current_iteration,
-                                attempts=attempt,
-                                last_error=result.stderr
-                            )
+                    # Raise RetryableError to trigger retry logic
+                    raise RetryableError(f"Unexpected output: {result.stdout}")
 
-                        # Return the failed result with error message updated
-                        result.error_message = f"Max retries exceeded: {result.stderr}"
-                        return result
-
-                    # Retry mit exponential backoff
-                    wait_time = 2 ** attempt
-                    logger.warning(f"Retrying in {wait_time}s... (Attempt {attempt}/{self.max_retries})")
-                    await asyncio.sleep(wait_time)
-                    continue
-
-                # Success!
-                return result
-
-            except Exception as e:
-                # This catches errors in logic, execute_command handles its own exceptions internally and returns result,
-                # but if execute_command raises something unexpectedly or logic here fails.
-
+            # 2. Check for execution failure
+            if result.exit_code != 0:
                 if self.error_logger:
+                    # Note: We don't have 'attempt' count here easily without modifying RetryHandler or tracking it externally.
+                    # RetryHandler logs the attempt count.
                     self.error_logger.log_command_error(
                         command=command,
-                        exit_code=-1,
-                        stderr=str(e),
-                        stdout="",
-                        duration_ms=0,
+                        exit_code=result.exit_code,
+                        stderr=result.stderr,
+                        stdout=result.stdout,
+                        duration_ms=int(result.duration_ms),
                         iteration=self.current_iteration,
-                        retry_attempt=attempt,
+                        retry_attempt=0, # RetryHandler handles counting
                         max_retries=self.max_retries
                     )
 
-                if attempt >= self.max_retries:
-                    if self.error_logger:
-                        self.error_logger.log_max_retries_exceeded(
-                            command=command,
-                            iteration=self.current_iteration,
-                            attempts=attempt,
-                            last_error=str(e)
-                        )
+                # Raise RetryableError to trigger retry logic
+                raise RetryableError(f"Command failed with exit code {result.exit_code}: {result.stderr}")
 
-                    return ExecutionResult(
-                        command=command,
-                        exit_code=-1,
-                        stdout="",
-                        stderr=str(e),
-                        duration_ms=0,
-                        error_message=f"Max retries exceeded: {str(e)}",
-                        timestamp=datetime.utcnow()
-                    )
+            return result
 
-                wait_time = 2 ** attempt
-                logger.warning(f"Retrying in {wait_time}s... (Attempt {attempt}/{self.max_retries})")
-                await asyncio.sleep(wait_time)
+        try:
+            return await RetryHandler.retry_action(_attempt_execution, max_retries=self.max_retries)
 
-        return ExecutionResult(
-            command=command,
-            exit_code=-1,
-            stdout="",
-            stderr="Unknown error after retries",
-            duration_ms=0,
-            timestamp=datetime.utcnow()
-        )
+        except MaxRetriesExceeded as e:
+            # Handle max retries exceeded
+            error_msg = str(e.__cause__) if e.__cause__ else str(e)
+
+            if self.error_logger:
+                self.error_logger.log_max_retries_exceeded(
+                    command=command,
+                    iteration=self.current_iteration,
+                    attempts=self.max_retries,
+                    last_error=error_msg
+                )
+
+            return ExecutionResult(
+                command=command,
+                exit_code=-1,
+                stdout="",
+                stderr=error_msg,
+                duration_ms=0,
+                error_message=f"Max retries exceeded: {error_msg}",
+                timestamp=datetime.utcnow()
+            )
+
+        except Exception as e:
+             # Unexpected error
+             return ExecutionResult(
+                command=command,
+                exit_code=-1,
+                stdout="",
+                stderr=str(e),
+                duration_ms=0,
+                error_message=str(e),
+                timestamp=datetime.utcnow()
+            )
 
     def _matches_expected_output(self, actual: str, expected: str) -> bool:
         """Check if actual output contains expected pattern (regex or substring)"""
